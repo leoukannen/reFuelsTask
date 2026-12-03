@@ -3,7 +3,8 @@
 # Same steps as prerequisites.bat. Each step first tries what is already available
 # and only prompts when something is missing or a check fails:
 #   1. Docker engine running and Docker Compose v2 available.
-#   2. ghcr.io login: uses stored Docker credentials; prompts for username/token only if they don't work.
+#   2. ghcr.io login with the classic token in ./ghcr.token (the GitHub user is looked up from the token).
+#      Without the file, a working token already stored by Docker is saved there; prompts only if none works.
 #   3. .env: keeps every existing value; prompts only for keys from .env.example that are missing or empty.
 #   4. Snowflake: authenticates with ./snowflake.token and the .env settings (SQL API query);
 #      prompts for a new token / account / role / warehouse only for what fails.
@@ -17,6 +18,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ENV_FILE="$ROOT/.env"
 EXAMPLE_FILE="$ROOT/.env.example"
 TOKEN_FILE="$ROOT/snowflake.token"
+GHCR_TOKEN_FILE="$ROOT/ghcr.token"
 IMAGE="${REFUELS_IMAGE:-ghcr.io/leoukannen/refuelstask:latest}"
 MAX_ATTEMPTS=3
 
@@ -141,43 +143,76 @@ else
         else echo error; fi
     }
     GHCR_HINT="GHCR needs a classic GitHub token (ghp_...) with read:packages; fine-grained tokens (github_pat_...) are not supported."
-    GHCR_OK=0
-    # With no stdin, 'docker login' re-validates stored credentials instead of prompting.
-    if docker login ghcr.io </dev/null >"$TMP_DIR/login.out" 2>&1; then
+
+    ghcr_try() { # TOKEN -> 0 if it logs in and can pull; sets GHCR_USER, PULL_STATE or GHCR_ERR
+        local token="$1"
+        if [[ "$token" == github_pat_* ]]; then
+            GHCR_ERR="it is a fine-grained token. $GHCR_HINT"; return 1
+        fi
+        # The GitHub user is looked up from the token; the token goes in a header file, never argv.
+        (umask 077 && printf 'Authorization: Bearer %s\n' "$token" > "$TMP_DIR/gh.hdr")
+        GHCR_USER="$(curl -sS --max-time 30 -H @"$TMP_DIR/gh.hdr" -H 'Accept: application/vnd.github+json' \
+            https://api.github.com/user 2>/dev/null | tr -d '\r\n' | sed -n 's/.*"login" *: *"\([^"]*\)".*/\1/p')"
+        rm -f "$TMP_DIR/gh.hdr"
+        if [ -z "$GHCR_USER" ]; then
+            GHCR_ERR="GitHub did not accept the token (wrong or expired)."; return 1
+        fi
+        if ! printf '%s' "$token" | docker login ghcr.io -u "$GHCR_USER" --password-stdin >"$TMP_DIR/login.out" 2>&1; then
+            GHCR_ERR="docker login failed: $(tail -1 "$TMP_DIR/login.out")"; return 1
+        fi
         PULL_STATE="$(pull_state)"
         if [ "$PULL_STATE" = "denied" ]; then
-            echo "  The stored ghcr.io login is accepted but cannot pull $IMAGE (access denied)."
-            echo "  $GHCR_HINT"
-        else
-            pass "Stored ghcr.io credentials are valid."
+            GHCR_ERR="logged in as $GHCR_USER, but pulling $IMAGE is denied. The token needs read:packages and access to the repository."
+            return 1
+        fi
+        return 0
+    }
+
+    save_ghcr_token() { (umask 077 && printf '%s' "$1" > "$GHCR_TOKEN_FILE"); }
+
+    docker_stored_token() { # prints the ghcr.io secret Docker's credential helper holds, if any
+        local cfg="${DOCKER_CONFIG:-$HOME/.docker}/config.json" store
+        [ -f "$cfg" ] || return 0
+        store="$(tr -d '\r\n' < "$cfg" | sed -n 's/.*"credsStore" *: *"\([^"]*\)".*/\1/p')"
+        [ -n "$store" ] && command -v "docker-credential-$store" >/dev/null 2>&1 || return 0
+        printf 'ghcr.io' | "docker-credential-$store" get 2>/dev/null \
+            | sed -n 's/.*"Secret" *: *"\([^"]*\)".*/\1/p'
+    }
+
+    GHCR_OK=0
+    if [ -s "$GHCR_TOKEN_FILE" ]; then
+        if ghcr_try "$(tr -d '\r\n' < "$GHCR_TOKEN_FILE")"; then
+            pass "ghcr.token works (logged in to ghcr.io as $GHCR_USER)."
             GHCR_OK=1
+        else
+            echo "  ghcr.token does not work: $GHCR_ERR"
         fi
     else
-        echo "  No working stored ghcr.io login. $GHCR_HINT"
+        stored="$(docker_stored_token)"
+        if [ -n "$stored" ] && ghcr_try "$stored"; then
+            save_ghcr_token "$stored"
+            pass "Saved the working ghcr.io token from Docker's credential store to ghcr.token (user $GHCR_USER)."
+            GHCR_OK=1
+        elif [ -n "$stored" ]; then
+            echo "  No ghcr.token found, and the token Docker has stored does not work: $GHCR_ERR"
+        else
+            echo "  No ghcr.token found. $GHCR_HINT"
+        fi
+        unset stored
     fi
     if [ "$GHCR_OK" -ne 1 ]; then
         for ((attempt = 1; attempt <= MAX_ATTEMPTS; attempt++)); do
-            prompt_value gh_user "GitHub username"
             prompt_value gh_token "GitHub classic token with read:packages" "" 1
-            if [[ "$gh_token" == github_pat_* ]]; then
-                echo "  That is a fine-grained token. $GHCR_HINT"
-                continue
+            if ghcr_try "$gh_token"; then
+                save_ghcr_token "$gh_token"
+                pass "Token saved to ghcr.token (gitignored); logged in to ghcr.io as $GHCR_USER."
+                GHCR_OK=1
+                break
             fi
-            if ! printf '%s' "$gh_token" | docker login ghcr.io -u "$gh_user" --password-stdin >"$TMP_DIR/login.out" 2>&1; then
-                echo "  Login failed: $(tail -1 "$TMP_DIR/login.out")"
-                continue
-            fi
-            PULL_STATE="$(pull_state)"
-            if [ "$PULL_STATE" = "denied" ]; then
-                echo "  Logged in, but pulling $IMAGE is denied. Check the token has read:packages and access to the repository."
-                continue
-            fi
-            pass "Logged in to ghcr.io as $gh_user."
-            GHCR_OK=1
-            break
+            echo "  That token does not work: $GHCR_ERR"
         done
         unset gh_token
-        [ "$GHCR_OK" -eq 1 ] || fail "Could not get a working ghcr.io login after $MAX_ATTEMPTS attempts."
+        [ "$GHCR_OK" -eq 1 ] || fail "Could not get a working ghcr.io token after $MAX_ATTEMPTS attempts."
     fi
     if [ "$GHCR_OK" -eq 1 ]; then
         case "$PULL_STATE" in

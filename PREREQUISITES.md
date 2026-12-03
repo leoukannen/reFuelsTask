@@ -16,7 +16,7 @@ The same script sets up **and** verifies. Every step first tries what is already
 | Step | Uses what's already there | Asks you only when |
 |---|---|---|
 | 1. **Docker** | Checks the engine is running and Docker Compose v2 is available. | Docker isn't running. You start it and press Enter to retry. |
-| 2. **GHCR** | Re-validates the `ghcr.io` login stored by Docker, and checks it can actually pull the runtime image. | There's no stored login, or it can't pull. It asks for your GitHub username and a **classic** token (`ghp_...`) with `read:packages` (typed hidden). |
+| 2. **GHCR** | Logs in to `ghcr.io` with the token in `ghcr.token`, and checks it can actually pull the runtime image. If the file is missing but Docker already has a working `ghcr.io` login, that token is saved to `ghcr.token`. | Neither works. It asks for a **classic** GitHub token (`ghp_...`) with `read:packages` (typed hidden) and saves it to `ghcr.token`. Your GitHub username is looked up from the token. |
 | 3. **`.env`** | Keeps every value already in `.env`. | A key from `.env.example` is missing or empty. Press Enter to accept the default in `[brackets]`. Keys containing `PASSWORD`, `TOKEN` or `SECRET` are typed hidden. |
 | 4. **Snowflake** | Authenticates with `snowflake.token` and the `.env` settings. | It depends on what fails (see the table below). |
 | 5. **Folders** | Creates `logs/` and `reports/` if they're missing. | Never. |
@@ -36,7 +36,7 @@ Each step prints `[PASS]`, `[WARN]` or `[FAIL]`. The exit code is `0` when nothi
 
 Every prompt allows at most 3 attempts. If the input ends (for example, the script runs with no terminal attached), the script stops with an error instead of waiting forever.
 
-To change a value that already works, edit `.env` or replace `snowflake.token` directly. To have the script ask again, delete the value from `.env` or delete the file, then re-run.
+To change a value that already works, edit `.env` or replace `snowflake.token` or `ghcr.token` directly. To have the script ask again, delete the value from `.env` or delete the file, then re-run.
 
 The `.sh` needs `curl`. The `.bat` runs Windows PowerShell code embedded in the same file (PowerShell ships with Windows).
 
@@ -45,9 +45,9 @@ The `.sh` needs `curl`. The `.bat` runs Windows PowerShell code embedded in the 
 If you'd rather not use the scripts:
 
 1. Install [Docker](https://docs.docker.com/get-docker/) (Docker Desktop on Windows and macOS) and make sure it's running. `docker compose version` must work.
-2. Log in to GHCR with a **classic** GitHub token (`ghp_...`) that has `read:packages`. GHCR doesn't accept fine-grained tokens (`github_pat_...`): `docker login` still succeeds with one, but every pull is denied.
+2. Save a **classic** GitHub token (`ghp_...`) with `read:packages`, with nothing else in the file, as `ghcr.token` in the project root, then log in with it. GHCR doesn't accept fine-grained tokens (`github_pat_...`): `docker login` still succeeds with one, but every pull is denied.
    ```sh
-   docker login ghcr.io
+   docker login ghcr.io -u <github-user> --password-stdin < ghcr.token
    ```
 3. Copy `.env.example` to `.env` and fill in every value (see below).
 4. Save your Snowflake programmatic access token, with nothing else in the file, as `snowflake.token` in the project root.
@@ -88,6 +88,15 @@ Scripts C and B authenticate to Snowflake with a programmatic access token (PAT)
 - **When it expires** (PATs have an expiry date), re-run the setup script. Snowflake rejects the old token, so the script asks for a new one.
 - **Network policy:** depending on your account settings, Snowflake may require the user to be covered by a network policy before a PAT can be used. If authentication is rejected, check this first.
 - Create the file before the first `docker run`. If it's missing, Docker creates an empty *directory* named `snowflake.token` in its place. The setup script removes that empty directory automatically and asks for the token.
+
+## GHCR token
+
+The host pulls the runtime image from GHCR with a classic GitHub token.
+
+- **Create one** on GitHub: **Settings** > **Developer settings** > **Personal access tokens** > **Tokens (classic)** > **Generate new token (classic)**, with the `read:packages` scope.
+- **Store it** by running the setup script, or by saving it as `ghcr.token` in the project root. `*.token` is gitignored. Never commit it.
+- It stays on the host. It's used only for `docker login ghcr.io` and is never mounted into the container.
+- **When it expires or is revoked,** re-run the setup script. GitHub rejects the old token, so the script asks for a new one.
 
 ## Next step
 

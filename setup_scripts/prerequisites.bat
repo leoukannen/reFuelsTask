@@ -3,7 +3,8 @@ rem Sets up and verifies everything needed before the pipeline can run (Windows)
 rem Same steps as prerequisites.sh. Each step first tries what is already available
 rem and only prompts when something is missing or a check fails:
 rem   1. Docker engine running and Docker Compose v2 available.
-rem   2. ghcr.io login: uses stored Docker credentials; prompts for username/token only if they don't work.
+rem   2. ghcr.io login with the classic token in .\ghcr.token (the GitHub user is looked up from the token).
+rem      Without the file, a working token already stored by Docker is saved there; prompts only if none works.
 rem   3. .env: keeps every existing value; prompts only for keys from .env.example that are missing or empty.
 rem   4. Snowflake: authenticates with .\snowflake.token and the .env settings (SQL API query);
 rem      prompts for a new token / account / role / warehouse only for what fails.
@@ -28,6 +29,7 @@ $Root        = $env:REFUELS_ROOT
 $EnvFile     = Join-Path $Root '.env'
 $ExampleFile = Join-Path $Root '.env.example'
 $TokenFile   = Join-Path $Root 'snowflake.token'
+$GhcrTokenFile = Join-Path $Root 'ghcr.token'
 $Image       = if ($env:REFUELS_IMAGE) { $env:REFUELS_IMAGE } else { 'ghcr.io/leoukannen/refuelstask:latest' }
 $MaxAttempts = 3
 $script:Failures = 0
@@ -156,43 +158,98 @@ if (-not $DockerOk) {
         return 'error'
     }
     $hint = 'GHCR needs a classic GitHub token (ghp_...) with read:packages; fine-grained tokens (github_pat_...) are not supported.'
+    $script:ghcrUser = ''; $script:ghcrErr = ''; $pullState = 'error'
+
+    # Token -> $true if it logs in and can pull. The GitHub user is looked up from the token.
+    function Test-GhcrToken([string]$Token) {
+        if ($Token.StartsWith('github_pat_')) { $script:ghcrErr = "it is a fine-grained token. $hint"; return $false }
+        try {
+            $me = Invoke-RestMethod -Uri 'https://api.github.com/user' -TimeoutSec 30 `
+                -Headers @{ 'Authorization' = "Bearer $Token"; 'Accept' = 'application/vnd.github+json' }
+            $script:ghcrUser = [string]$me.login
+        } catch { $script:ghcrUser = '' }
+        if (-not $script:ghcrUser) { $script:ghcrErr = 'GitHub did not accept the token (wrong or expired).'; return $false }
+        # Not a PowerShell pipe: with a UTF-8 console it prepends a byte-order mark, which corrupts
+        # the password. The process stdin writer takes the console input encoding, so that is set to
+        # BOM-less UTF-8 while the process starts.
+        $psi = New-Object Diagnostics.ProcessStartInfo 'docker', "login ghcr.io -u $($script:ghcrUser) --password-stdin"
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+        $prevEnc = [Console]::InputEncoding
+        try { [Console]::InputEncoding = New-Object Text.UTF8Encoding $false; $p = [Diagnostics.Process]::Start($psi) }
+        finally { [Console]::InputEncoding = $prevEnc }
+        $p.StandardInput.Write($Token); $p.StandardInput.Close()
+        $errTask = $p.StandardError.ReadToEndAsync()
+        $out = $p.StandardOutput.ReadToEnd() + $errTask.Result
+        $p.WaitForExit()
+        if ($p.ExitCode -ne 0) {
+            $script:ghcrErr = 'docker login failed: ' + (($out.Trim() -split "`n") | Select-Object -Last 1); return $false
+        }
+        $script:pullState = Get-PullState
+        if ($script:pullState -eq 'denied') {
+            $script:ghcrErr = "logged in as $($script:ghcrUser), but pulling $Image is denied. The token needs read:packages and access to the repository."
+            return $false
+        }
+        return $true
+    }
+
+    # The ghcr.io secret Docker's credential helper holds, if any.
+    function Get-DockerStoredToken {
+        $cfgDir = if ($env:DOCKER_CONFIG) { $env:DOCKER_CONFIG } else { Join-Path $env:USERPROFILE '.docker' }
+        $cfg = Join-Path $cfgDir 'config.json'
+        if (-not (Test-Path -LiteralPath $cfg -PathType Leaf)) { return '' }
+        try { $store = [string](Get-Content -Raw -LiteralPath $cfg | ConvertFrom-Json).credsStore } catch { return '' }
+        if (-not $store -or -not (Get-Command "docker-credential-$store" -ErrorAction SilentlyContinue)) { return '' }
+        # The helper reads the server name from stdin and must get it without a newline,
+        # which a PowerShell pipe would append, so it is fed from a file through cmd.
+        $in = "$TmpOut.in"
+        try {
+            [IO.File]::WriteAllText($in, 'ghcr.io')
+            cmd /c "docker-credential-$store get <`"$in`" >`"$TmpOut`" 2>nul"
+            if ($LASTEXITCODE -ne 0) { return '' }
+            return [string]([IO.File]::ReadAllText($TmpOut) | ConvertFrom-Json).Secret
+        } catch { return '' }
+        finally { Remove-Item -LiteralPath $in -ErrorAction SilentlyContinue; [IO.File]::WriteAllText($TmpOut, '') }
+    }
+
+    function Save-GhcrToken([string]$Token) { [IO.File]::WriteAllText($GhcrTokenFile, $Token) }
+
     $ghcrOk = $false
-    $pullState = 'error'
-    # With no stdin, 'docker login' re-validates stored credentials instead of prompting.
-    if ((Run-Cmd 'docker login ghcr.io') -eq 0) {
-        $pullState = Get-PullState
-        if ($pullState -eq 'denied') {
-            Write-Host "  The stored ghcr.io login is accepted but cannot pull $Image (access denied)."
-            Write-Host "  $hint"
-        } else {
-            Pass 'Stored ghcr.io credentials are valid.'
+    if ((Test-Path -LiteralPath $GhcrTokenFile -PathType Leaf) -and ([IO.File]::ReadAllText($GhcrTokenFile)).Trim()) {
+        if (Test-GhcrToken ([IO.File]::ReadAllText($GhcrTokenFile)).Trim()) {
+            Pass "ghcr.token works (logged in to ghcr.io as $($script:ghcrUser))."
             $ghcrOk = $true
+        } else {
+            Write-Host "  ghcr.token does not work: $($script:ghcrErr)"
         }
     } else {
-        Write-Host "  No working stored ghcr.io login. $hint"
+        $stored = Get-DockerStoredToken
+        if ($stored -and (Test-GhcrToken $stored)) {
+            Save-GhcrToken $stored
+            Pass "Saved the working ghcr.io token from Docker's credential store to ghcr.token (user $($script:ghcrUser))."
+            $ghcrOk = $true
+        } elseif ($stored) {
+            Write-Host "  No ghcr.token found, and the token Docker has stored does not work: $($script:ghcrErr)"
+        } else {
+            Write-Host "  No ghcr.token found. $hint"
+        }
+        $stored = $null
     }
     if (-not $ghcrOk) {
         for ($i = 1; $i -le $MaxAttempts; $i++) {
-            $user  = Prompt-Value 'GitHub username'
             $token = Prompt-Value 'GitHub classic token with read:packages' '' $true
-            if ($token.StartsWith('github_pat_')) { Write-Host "  That is a fine-grained token. $hint"; continue }
-            $out = $token | docker login ghcr.io -u $user --password-stdin 2>&1 | Out-String
-            if ($LASTEXITCODE -ne 0) {
-                Write-Host ('  Login failed: ' + (($out.Trim() -split "`n") | Select-Object -Last 1))
-                continue
+            if (Test-GhcrToken $token) {
+                Save-GhcrToken $token
+                Pass "Token saved to ghcr.token (gitignored); logged in to ghcr.io as $($script:ghcrUser)."
+                $ghcrOk = $true
+                break
             }
-            $pullState = Get-PullState
-            if ($pullState -eq 'denied') {
-                Write-Host "  Logged in, but pulling $Image is denied. Check the token has read:packages and access to the repository."
-                continue
-            }
-            Pass "Logged in to ghcr.io as $user."
-            $ghcrOk = $true
-            break
+            Write-Host "  That token does not work: $($script:ghcrErr)"
         }
         $token = $null
-        if (-not $ghcrOk) { Fail "Could not get a working ghcr.io login after $MaxAttempts attempts." }
+        if (-not $ghcrOk) { Fail "Could not get a working ghcr.io token after $MaxAttempts attempts." }
     }
+    $pullState = $script:pullState
     if ($ghcrOk) {
         switch ($pullState) {
             'ok'      { Pass "Runtime image $Image is reachable." }

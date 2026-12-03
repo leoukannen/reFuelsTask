@@ -203,3 +203,15 @@ Answers longer than 400 characters keep only their last 400 characters.
 **Answer:**
 
 > With the new classic token, the prerequisites check passes, including pulling the image. Pulled v0.1 and latest from GHCR: same digest, built by CI from d1da8f8 (labels version=v0.1). A full run with the pulled image: A skipped unchanged files, C found Snowflake ready, B had nothing to send. Exit code 0; errors.log is empty.
+
+---
+
+## 15. 2026-12-03 15:21:40 +0100
+
+**Prompt:**
+
+> have the ghcr token be stored in a file at the same level as snowflake.token
+
+**Answer:**
+
+> Both prerequisites scripts now use ./ghcr.token (gitignored). If the file is missing, they save Docker's stored login when it works. Otherwise they prompt. The GitHub user is looked up from the token. Fixed a Windows bug: PowerShell prepended a BOM to the token piped to docker login. Tested the file, the migration and bad tokens on .sh and .bat. Docs updated. Not committed.

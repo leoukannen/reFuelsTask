@@ -95,7 +95,8 @@ Within a file, identical rows for the same record key are de-duplicated, with a 
 ### 4. Secrets
 - Configuration is provided via environment variables in `.env`. All `.env` files must be gitignored.
 - The Snowflake programmatic access token (PAT) is **not** kept in `.env`. It lives in `{project_root}/snowflake.token` (gitignored via `*.token`). It is mounted read-only into the container at `/run/secrets/snowflake_token`, as a Docker Compose secret or a `docker run -v` mount.
-- `setup_scripts/prerequisites.*` prompt for both, with secrets typed hidden. See [PREREQUISITES.md](PREREQUISITES.md).
+- The GHCR token (a classic GitHub token with `read:packages`) lives next to it in `{project_root}/ghcr.token`, also gitignored. Only the host uses it, to `docker login ghcr.io` before pulling; it never enters the container. The GitHub user name is looked up from the token, so nothing else is stored.
+- `setup_scripts/prerequisites.*` prompt for these, with secrets typed hidden. See [PREREQUISITES.md](PREREQUISITES.md).
 
 ### 5. Scheduling - Data intake
 - By default, the Python container runs the full sequence (A → C → B) when it starts and shuts down when it finishes.
