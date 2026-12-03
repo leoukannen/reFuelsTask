@@ -4,7 +4,7 @@
 # and only prompts when something is missing or a check fails:
 #   1. Docker engine running and Docker Compose v2 available.
 #   2. ghcr.io login with the classic token in ./ghcr.token (the GitHub user is looked up from the token).
-#      Without the file, a working token already stored by Docker is saved there; prompts only if none works.
+#      Prompts for a token (and saves it there) only if the file is missing or the token does not work.
 #   3. .env: keeps every existing value; prompts only for keys from .env.example that are missing or empty.
 #   4. Snowflake: authenticates with ./snowflake.token and the .env settings (SQL API query);
 #      prompts for a new token / account / role / warehouse only for what fails.
@@ -170,15 +170,7 @@ else
 
     save_ghcr_token() { (umask 077 && printf '%s' "$1" > "$GHCR_TOKEN_FILE"); }
 
-    docker_stored_token() { # prints the ghcr.io secret Docker's credential helper holds, if any
-        local cfg="${DOCKER_CONFIG:-$HOME/.docker}/config.json" store
-        [ -f "$cfg" ] || return 0
-        store="$(tr -d '\r\n' < "$cfg" | sed -n 's/.*"credsStore" *: *"\([^"]*\)".*/\1/p')"
-        [ -n "$store" ] && command -v "docker-credential-$store" >/dev/null 2>&1 || return 0
-        printf 'ghcr.io' | "docker-credential-$store" get 2>/dev/null \
-            | sed -n 's/.*"Secret" *: *"\([^"]*\)".*/\1/p'
-    }
-
+    # The token comes only from ghcr.token (or the prompt), never from Docker's credential store.
     GHCR_OK=0
     if [ -s "$GHCR_TOKEN_FILE" ]; then
         if ghcr_try "$(tr -d '\r\n' < "$GHCR_TOKEN_FILE")"; then
@@ -188,17 +180,7 @@ else
             echo "  ghcr.token does not work: $GHCR_ERR"
         fi
     else
-        stored="$(docker_stored_token)"
-        if [ -n "$stored" ] && ghcr_try "$stored"; then
-            save_ghcr_token "$stored"
-            pass "Saved the working ghcr.io token from Docker's credential store to ghcr.token (user $GHCR_USER)."
-            GHCR_OK=1
-        elif [ -n "$stored" ]; then
-            echo "  No ghcr.token found, and the token Docker has stored does not work: $GHCR_ERR"
-        else
-            echo "  No ghcr.token found. $GHCR_HINT"
-        fi
-        unset stored
+        echo "  No ghcr.token found. $GHCR_HINT"
     fi
     if [ "$GHCR_OK" -ne 1 ]; then
         for ((attempt = 1; attempt <= MAX_ATTEMPTS; attempt++)); do

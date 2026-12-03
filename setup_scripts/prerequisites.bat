@@ -4,7 +4,7 @@ rem Same steps as prerequisites.sh. Each step first tries what is already availa
 rem and only prompts when something is missing or a check fails:
 rem   1. Docker engine running and Docker Compose v2 available.
 rem   2. ghcr.io login with the classic token in .\ghcr.token (the GitHub user is looked up from the token).
-rem      Without the file, a working token already stored by Docker is saved there; prompts only if none works.
+rem      Prompts for a token (and saves it there) only if the file is missing or the token does not work.
 rem   3. .env: keeps every existing value; prompts only for keys from .env.example that are missing or empty.
 rem   4. Snowflake: authenticates with .\snowflake.token and the .env settings (SQL API query);
 rem      prompts for a new token / account / role / warehouse only for what fails.
@@ -193,27 +193,9 @@ if (-not $DockerOk) {
         return $true
     }
 
-    # The ghcr.io secret Docker's credential helper holds, if any.
-    function Get-DockerStoredToken {
-        $cfgDir = if ($env:DOCKER_CONFIG) { $env:DOCKER_CONFIG } else { Join-Path $env:USERPROFILE '.docker' }
-        $cfg = Join-Path $cfgDir 'config.json'
-        if (-not (Test-Path -LiteralPath $cfg -PathType Leaf)) { return '' }
-        try { $store = [string](Get-Content -Raw -LiteralPath $cfg | ConvertFrom-Json).credsStore } catch { return '' }
-        if (-not $store -or -not (Get-Command "docker-credential-$store" -ErrorAction SilentlyContinue)) { return '' }
-        # The helper reads the server name from stdin and must get it without a newline,
-        # which a PowerShell pipe would append, so it is fed from a file through cmd.
-        $in = "$TmpOut.in"
-        try {
-            [IO.File]::WriteAllText($in, 'ghcr.io')
-            cmd /c "docker-credential-$store get <`"$in`" >`"$TmpOut`" 2>nul"
-            if ($LASTEXITCODE -ne 0) { return '' }
-            return [string]([IO.File]::ReadAllText($TmpOut) | ConvertFrom-Json).Secret
-        } catch { return '' }
-        finally { Remove-Item -LiteralPath $in -ErrorAction SilentlyContinue; [IO.File]::WriteAllText($TmpOut, '') }
-    }
-
     function Save-GhcrToken([string]$Token) { [IO.File]::WriteAllText($GhcrTokenFile, $Token) }
 
+    # The token comes only from ghcr.token (or the prompt), never from Docker's credential store.
     $ghcrOk = $false
     if ((Test-Path -LiteralPath $GhcrTokenFile -PathType Leaf) -and ([IO.File]::ReadAllText($GhcrTokenFile)).Trim()) {
         if (Test-GhcrToken ([IO.File]::ReadAllText($GhcrTokenFile)).Trim()) {
@@ -223,17 +205,7 @@ if (-not $DockerOk) {
             Write-Host "  ghcr.token does not work: $($script:ghcrErr)"
         }
     } else {
-        $stored = Get-DockerStoredToken
-        if ($stored -and (Test-GhcrToken $stored)) {
-            Save-GhcrToken $stored
-            Pass "Saved the working ghcr.io token from Docker's credential store to ghcr.token (user $($script:ghcrUser))."
-            $ghcrOk = $true
-        } elseif ($stored) {
-            Write-Host "  No ghcr.token found, and the token Docker has stored does not work: $($script:ghcrErr)"
-        } else {
-            Write-Host "  No ghcr.token found. $hint"
-        }
-        $stored = $null
+        Write-Host "  No ghcr.token found. $hint"
     }
     if (-not $ghcrOk) {
         for ($i = 1; $i -le $MaxAttempts; $i++) {

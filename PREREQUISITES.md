@@ -16,7 +16,7 @@ The same script sets up **and** verifies. Every step first tries what is already
 | Step | Uses what's already there | Asks you only when |
 |---|---|---|
 | 1. **Docker** | Checks the engine is running and Docker Compose v2 is available. | Docker isn't running. You start it and press Enter to retry. |
-| 2. **GHCR** | Logs in to `ghcr.io` with the token in `ghcr.token`, and checks it can actually pull the runtime image. If the file is missing but Docker already has a working `ghcr.io` login, that token is saved to `ghcr.token`. | Neither works. It asks for a **classic** GitHub token (`ghp_...`) with `read:packages` (typed hidden) and saves it to `ghcr.token`. Your GitHub username is looked up from the token. |
+| 2. **GHCR** | Logs in to `ghcr.io` with the token in `ghcr.token`, and checks it can actually pull the runtime image. Tokens are read only from the file, never from Docker's credential store. | The file is missing or its token doesn't work. It asks for a **classic** GitHub token (`ghp_...`) with `read:packages` (typed hidden) and saves it to `ghcr.token`. Your GitHub username is looked up from the token. |
 | 3. **`.env`** | Keeps every value already in `.env`. | A key from `.env.example` is missing or empty. Press Enter to accept the default in `[brackets]`. Keys containing `PASSWORD`, `TOKEN` or `SECRET` are typed hidden. |
 | 4. **Snowflake** | Authenticates with `snowflake.token` and the `.env` settings. | It depends on what fails (see the table below). |
 | 5. **Folders** | Creates `logs/` and `reports/` if they're missing. | Never. |

@@ -239,3 +239,27 @@ Answers longer than 400 characters keep only their last 400 characters.
 **Answer:**
 
 > Committed the licence_summary view (migration 0002, Snowflake view created by script C, tests, README, PROMPTS.md) to main and pushed it to origin. No tag was pushed, so CI does not build an image. .env and the token files stay untracked.
+
+---
+
+## 18. 2026-12-03 16:40:08 +0100
+
+**Prompt:**
+
+> one last thing, do not use docker credential store for either ghcr or snowflake tokens. either the file is on the project root or it isnt.
+
+**Answer:**
+
+> Tested both scripts: with the file present, the GHCR step passes. With it absent, they say no ghcr.token was found and prompt (with no input, they stop). The token was restored afterwards. Note: docker login itself still records the login in Docker's credential store, as Docker always does; nothing reads it back. Not committed.
+
+---
+
+## 19. 2026-12-03 16:40:34 +0100
+
+**Prompt:**
+
+> commit and push
+
+**Answer:**
+
+> Committed the file-only token handling (prerequisites.sh/.bat, PREREQUISITES.md, PROMPTS.md) to main and pushed it to origin. No tag was pushed.
