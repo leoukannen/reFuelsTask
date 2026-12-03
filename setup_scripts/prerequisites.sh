@@ -132,32 +132,59 @@ echo "[2/5] GitHub Container Registry (ghcr.io)"
 if [ "$DOCKER_OK" -ne 1 ]; then
     fail "Skipped: Docker is not available."
 else
+    # A login can be accepted and still be unable to pull: GHCR only honours classic tokens
+    # (ghp_...) with read:packages. So "working" means: login accepted AND pulls not denied.
+    pull_state() { # -> ok | missing (not published yet) | denied | error
+        if docker manifest inspect "$IMAGE" >/dev/null 2>"$TMP_DIR/manifest.err"; then echo ok
+        elif grep -qiE "denied|unauthorized|forbidden" "$TMP_DIR/manifest.err"; then echo denied
+        elif grep -qiE "manifest unknown|not found" "$TMP_DIR/manifest.err"; then echo missing
+        else echo error; fi
+    }
+    GHCR_HINT="GHCR needs a classic GitHub token (ghp_...) with read:packages; fine-grained tokens (github_pat_...) are not supported."
     GHCR_OK=0
     # With no stdin, 'docker login' re-validates stored credentials instead of prompting.
     if docker login ghcr.io </dev/null >"$TMP_DIR/login.out" 2>&1; then
-        pass "Stored ghcr.io credentials are valid."
-        GHCR_OK=1
+        PULL_STATE="$(pull_state)"
+        if [ "$PULL_STATE" = "denied" ]; then
+            echo "  The stored ghcr.io login is accepted but cannot pull $IMAGE (access denied)."
+            echo "  $GHCR_HINT"
+        else
+            pass "Stored ghcr.io credentials are valid."
+            GHCR_OK=1
+        fi
     else
-        echo "  No working stored ghcr.io login. Log in with a GitHub token that has read:packages."
+        echo "  No working stored ghcr.io login. $GHCR_HINT"
+    fi
+    if [ "$GHCR_OK" -ne 1 ]; then
         for ((attempt = 1; attempt <= MAX_ATTEMPTS; attempt++)); do
             prompt_value gh_user "GitHub username"
-            prompt_value gh_token "GitHub token" "" 1
-            if printf '%s' "$gh_token" | docker login ghcr.io -u "$gh_user" --password-stdin >"$TMP_DIR/login.out" 2>&1; then
-                pass "Logged in to ghcr.io as $gh_user."
-                GHCR_OK=1
-                break
+            prompt_value gh_token "GitHub classic token with read:packages" "" 1
+            if [[ "$gh_token" == github_pat_* ]]; then
+                echo "  That is a fine-grained token. $GHCR_HINT"
+                continue
             fi
-            echo "  Login failed: $(tail -1 "$TMP_DIR/login.out")"
+            if ! printf '%s' "$gh_token" | docker login ghcr.io -u "$gh_user" --password-stdin >"$TMP_DIR/login.out" 2>&1; then
+                echo "  Login failed: $(tail -1 "$TMP_DIR/login.out")"
+                continue
+            fi
+            PULL_STATE="$(pull_state)"
+            if [ "$PULL_STATE" = "denied" ]; then
+                echo "  Logged in, but pulling $IMAGE is denied. Check the token has read:packages and access to the repository."
+                continue
+            fi
+            pass "Logged in to ghcr.io as $gh_user."
+            GHCR_OK=1
+            break
         done
         unset gh_token
-        [ "$GHCR_OK" -eq 1 ] || fail "Could not log in to ghcr.io after $MAX_ATTEMPTS attempts."
+        [ "$GHCR_OK" -eq 1 ] || fail "Could not get a working ghcr.io login after $MAX_ATTEMPTS attempts."
     fi
     if [ "$GHCR_OK" -eq 1 ]; then
-        if docker manifest inspect "$IMAGE" >/dev/null 2>"$TMP_DIR/manifest.err"; then
-            pass "Runtime image $IMAGE is reachable."
-        else
-            warn "Runtime image $IMAGE is not reachable yet (not published, or no access)."
-        fi
+        case "$PULL_STATE" in
+            ok)      pass "Runtime image $IMAGE is reachable." ;;
+            missing) warn "Runtime image $IMAGE is not published yet (no release tag pushed)." ;;
+            *)       warn "Could not check runtime image $IMAGE: $(head -1 "$TMP_DIR/manifest.err")" ;;
+        esac
     fi
 fi
 echo

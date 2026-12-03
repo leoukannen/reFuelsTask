@@ -16,7 +16,7 @@ The same script sets up **and** verifies. Every step first tries what is already
 | Step | Uses what's already there | Asks you only when |
 |---|---|---|
 | 1. **Docker** | Checks the engine is running and Docker Compose v2 is available. | Docker isn't running. You start it and press Enter to retry. |
-| 2. **GHCR** | Re-validates the `ghcr.io` login stored by Docker. | There's no stored login or it no longer works. It asks for your GitHub username and a token with `read:packages` (typed hidden). |
+| 2. **GHCR** | Re-validates the `ghcr.io` login stored by Docker, and checks it can actually pull the runtime image. | There's no stored login, or it can't pull. It asks for your GitHub username and a **classic** token (`ghp_...`) with `read:packages` (typed hidden). |
 | 3. **`.env`** | Keeps every value already in `.env`. | A key from `.env.example` is missing or empty. Press Enter to accept the default in `[brackets]`. Keys containing `PASSWORD`, `TOKEN` or `SECRET` are typed hidden. |
 | 4. **Snowflake** | Authenticates with `snowflake.token` and the `.env` settings. | It depends on what fails (see the table below). |
 | 5. **Folders** | Creates `logs/` and `reports/` if they're missing. | Never. |
@@ -45,7 +45,7 @@ The `.sh` needs `curl`. The `.bat` runs Windows PowerShell code embedded in the 
 If you'd rather not use the scripts:
 
 1. Install [Docker](https://docs.docker.com/get-docker/) (Docker Desktop on Windows and macOS) and make sure it's running. `docker compose version` must work.
-2. Log in to GHCR with a GitHub token that has `read:packages`:
+2. Log in to GHCR with a **classic** GitHub token (`ghp_...`) that has `read:packages`. GHCR doesn't accept fine-grained tokens (`github_pat_...`): `docker login` still succeeds with one, but every pull is denied.
    ```sh
    docker login ghcr.io
    ```

@@ -146,26 +146,59 @@ Write-Host '[2/5] GitHub Container Registry (ghcr.io)'
 if (-not $DockerOk) {
     Fail 'Skipped: Docker is not available.'
 } else {
+    # A login can be accepted and still be unable to pull: GHCR only honours classic tokens
+    # (ghp_...) with read:packages. So "working" means: login accepted AND pulls not denied.
+    function Get-PullState {   # ok | missing (not published yet) | denied | error
+        if ((Run-Cmd "docker manifest inspect $Image") -eq 0) { return 'ok' }
+        $err = [IO.File]::ReadAllText($TmpOut)
+        if ($err -match 'denied|unauthorized|forbidden') { return 'denied' }
+        if ($err -match 'manifest unknown|not found') { return 'missing' }
+        return 'error'
+    }
+    $hint = 'GHCR needs a classic GitHub token (ghp_...) with read:packages; fine-grained tokens (github_pat_...) are not supported.'
     $ghcrOk = $false
+    $pullState = 'error'
     # With no stdin, 'docker login' re-validates stored credentials instead of prompting.
     if ((Run-Cmd 'docker login ghcr.io') -eq 0) {
-        Pass 'Stored ghcr.io credentials are valid.'
-        $ghcrOk = $true
+        $pullState = Get-PullState
+        if ($pullState -eq 'denied') {
+            Write-Host "  The stored ghcr.io login is accepted but cannot pull $Image (access denied)."
+            Write-Host "  $hint"
+        } else {
+            Pass 'Stored ghcr.io credentials are valid.'
+            $ghcrOk = $true
+        }
     } else {
-        Write-Host '  No working stored ghcr.io login. Log in with a GitHub token that has read:packages.'
+        Write-Host "  No working stored ghcr.io login. $hint"
+    }
+    if (-not $ghcrOk) {
         for ($i = 1; $i -le $MaxAttempts; $i++) {
             $user  = Prompt-Value 'GitHub username'
-            $token = Prompt-Value 'GitHub token' '' $true
+            $token = Prompt-Value 'GitHub classic token with read:packages' '' $true
+            if ($token.StartsWith('github_pat_')) { Write-Host "  That is a fine-grained token. $hint"; continue }
             $out = $token | docker login ghcr.io -u $user --password-stdin 2>&1 | Out-String
-            if ($LASTEXITCODE -eq 0) { Pass "Logged in to ghcr.io as $user."; $ghcrOk = $true; break }
-            Write-Host ('  Login failed: ' + (($out.Trim() -split "`n") | Select-Object -Last 1))
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host ('  Login failed: ' + (($out.Trim() -split "`n") | Select-Object -Last 1))
+                continue
+            }
+            $pullState = Get-PullState
+            if ($pullState -eq 'denied') {
+                Write-Host "  Logged in, but pulling $Image is denied. Check the token has read:packages and access to the repository."
+                continue
+            }
+            Pass "Logged in to ghcr.io as $user."
+            $ghcrOk = $true
+            break
         }
         $token = $null
-        if (-not $ghcrOk) { Fail "Could not log in to ghcr.io after $MaxAttempts attempts." }
+        if (-not $ghcrOk) { Fail "Could not get a working ghcr.io login after $MaxAttempts attempts." }
     }
     if ($ghcrOk) {
-        if ((Run-Cmd "docker manifest inspect $Image") -eq 0) { Pass "Runtime image $Image is reachable." }
-        else { Warn "Runtime image $Image is not reachable yet (not published, or no access)." }
+        switch ($pullState) {
+            'ok'      { Pass "Runtime image $Image is reachable." }
+            'missing' { Warn "Runtime image $Image is not published yet (no release tag pushed)." }
+            default   { Warn "Could not check runtime image $Image." }
+        }
     }
 }
 Write-Host ''

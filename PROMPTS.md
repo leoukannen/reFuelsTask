@@ -179,3 +179,15 @@ Answers longer than 400 characters keep only their last 400 characters.
 **Answer:**
 
 > Added Dockerfile, docker-compose.yaml, release.yaml (tests, then a no-cache build pushed to GHCR) and src/refuels: A uses dlt plus a history merge, C builds Snowflake tables from the models, B uses PUT/COPY/MERGE with per-row tracking. Live run: 179,314 rows to PostgreSQL and Snowflake, counts match. Fixed: SNOWFLAKE_USER must be the login name (prerequisites now sync it). 17 tests pass.
+
+---
+
+## 13. 2026-12-03 15:05:29 +0100
+
+**Prompt:**
+
+> commit and push the current repository, then run a test that leverages ghrc; after uploading the current repository state, send a tag v0.1 which should produce the artifacts required, in fact test a normal execution by sending no tags -- there should be no built artifacts to retrieve. then send the tag and retry.
+
+**Answer:**
+
+> Pushed d1da8f8. No-tag test: 0 workflow runs, no GHCR image. Tag v0.1: tests and a no-cache build passed, and v0.1 and latest were pushed (same digest). Pulling on this machine was denied: the stored GHCR login is a fine-grained token, which GHCR rejects. Prerequisites scripts now detect that and ask for a classic ghp_ token with read:packages. Retry needs that token.
