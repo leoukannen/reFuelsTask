@@ -1,9 +1,11 @@
+import hashlib
 from datetime import date
 
 import pytest
 
 from refuels.intake.validate import (
     EXPECTED_HEADER,
+    KEY_FIELDS,
     HeaderError,
     QuarantinedRow,
     ValidRow,
@@ -49,6 +51,23 @@ def test_record_key_ignores_non_key_columns_but_hash_does_not():
     b = validate_row({**GOOD, "VehiclesSpecified": "3"}, 3)
     assert a.record_key == b.record_key
     assert a.row_hash != b.row_hash
+
+
+def test_record_key_is_licence_oc_address_manager_director():
+    assert KEY_FIELDS == ("LicenceNumber", "OCAddress", "TransportManager", "DirectorOrPartner")
+    base = validate_row(dict(GOOD), 2)
+    renamed = validate_row({**GOOD, "OperatorName": "Renamed Ltd"}, 3)
+    moved = validate_row({**GOOD, "OCAddress": "1 Other Road"}, 4)
+    assert renamed.record_key == base.record_key   # operator name is no longer part of the key
+    assert moved.record_key != base.record_key
+
+
+def test_record_key_with_empty_oc_address():
+    out = validate_row({**GOOD, "OCAddress": "  "}, 2)
+    assert out.values["oc_address"] is None
+    expected = hashlib.sha256("\x1f".join(
+        [GOOD["LicenceNumber"], "", GOOD["TransportManager"], GOOD["DirectorOrPartner"]]).encode()).hexdigest()
+    assert out.record_key == expected  # same formula as migration 0003 (coalesce to '')
 
 
 @pytest.mark.parametrize("field,value,reason", [

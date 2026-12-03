@@ -263,3 +263,27 @@ Answers longer than 400 characters keep only their last 400 characters.
 **Answer:**
 
 > Committed the file-only token handling (prerequisites.sh/.bat, PREREQUISITES.md, PROMPTS.md) to main and pushed it to origin. No tag was pushed.
+
+---
+
+## 20. 2026-12-03 16:56:59 +0100
+
+**Prompt:**
+
+> change intake validation for record identity to ("LicenceNumber", "OCAddress", "TransportManager", "DirectorOrPartner")
+
+**Answer:**
+
+> Live run blocked: the app can't log in to PostgreSQL. The pgdata volume no longer has role refuels or refuels1 (it changed during this session). Checked against the real data beforehand: no key clashes, and the SQL formula reproduces the Python keys exactly. 23 tests pass. Align .env with the volume (or recreate it), then run; B will re-send all rows once. Not committed.
+
+---
+
+## 21. 2026-12-03 17:02:19 +0100
+
+**Prompt:**
+
+> do commit and push and after waiting 2 minutes push tag v0.5
+
+**Answer:**
+
+> Committed the record identity change (key LicenceNumber + OCAddress + TransportManager + DirectorOrPartner, migration 0003, upload fingerprint, tests, docs) and pushed to main. After 2 minutes, tagged that commit v0.5 and pushed the tag, which starts the CI build that publishes the image to GHCR.

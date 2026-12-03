@@ -57,7 +57,7 @@ If A fails, C and B still run, so rows stored earlier can still be sent. If C fa
 
 #### Data model
 - **Change tracking:** every change to a record is tracked (full history), not just the current state.
-- **Record identity / deduplication key:** `LicenceNumber` + `OperatorName` + `TransportManager` + `DirectorOrPartner`.
+- **Record identity / deduplication key:** `LicenceNumber` + `OCAddress` + `TransportManager` + `DirectorOrPartner`. `OCAddress` (the operating centre) is optional; an empty one counts as an empty value in the key. Until migration `0003` the key used `OperatorName` in place of `OCAddress`; that migration re-computes the key of every stored row, so existing history carries on under the new identity.
 - **Validation:** rows that fail validation are written to a quarantine table in PostgreSQL. Every quarantined item is also logged to `warnings.log`.
 
 PostgreSQL tables (schema `refuels`, defined in `src/refuels/db/models.py`, migrations in `migrations/versions/`):

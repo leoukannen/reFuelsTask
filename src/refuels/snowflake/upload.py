@@ -33,7 +33,9 @@ TABLE = LicenceRecord.__table__
 COLUMNS = [c.name for c in TABLE.columns]
 SF_COLUMNS = [c.upper() for c in COLUMNS]
 
-_FINGERPRINT = "md5(lr.row_hash || '|' || coalesce(lr.valid_to::text, ''))"
+# Covers everything that can change on a stored row: its data, its closing, and its key
+# (re-computed by a migration when the record identity changes).
+_FINGERPRINT = "md5(lr.record_key || '|' || lr.row_hash || '|' || coalesce(lr.valid_to::text, ''))"
 _UNSENT_WHERE = f"su.record_id IS NULL OR su.fingerprint <> {_FINGERPRINT}"
 _SELECT_UNSENT = text(f"""
     SELECT {', '.join('lr.' + c for c in COLUMNS)}, {_FINGERPRINT} AS fingerprint

@@ -41,7 +41,9 @@ COLUMN_MAP: dict[str, str] = {
 EXPECTED_HEADER = list(COLUMN_MAP)
 
 # The record identity agreed for this project (README, "Data model").
-KEY_FIELDS = ("LicenceNumber", "OperatorName", "TransportManager", "DirectorOrPartner")
+# OCAddress is optional: an empty one is part of the key as an empty value.
+# Changing this needs a migration that re-keys stored rows (see migrations/versions/0003).
+KEY_FIELDS = ("LicenceNumber", "OCAddress", "TransportManager", "DirectorOrPartner")
 
 INT_FIELDS = {"NumberOfVehiclesAuthorised", "NumberOfTrailersAuthorised", "VehiclesSpecified", "TrailersSpecified"}
 DATE_FIELDS = {"ContinuationDate"}
@@ -195,7 +197,7 @@ def validate_file(path: Path) -> FileValidation:
                 result.quarantined.append(QuarantinedRow(
                     r.line_number, raw,
                     [f"conflicting rows for the same record key "
-                     f"(LicenceNumber, OperatorName, TransportManager, DirectorOrPartner) on lines {lines}"],
+                     f"({', '.join(KEY_FIELDS)}) on lines {lines}"],
                 ))
     result.valid.sort(key=lambda r: r.line_number)
     result.quarantined.sort(key=lambda r: r.line_number)

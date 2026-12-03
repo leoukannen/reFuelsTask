@@ -59,7 +59,7 @@ class SourceFile(Base):
 class LicenceRecord(Base):
     """Operator licence records with full change history (type-2 slowly changing dimension).
 
-    Identity: LicenceNumber + OperatorName + TransportManager + DirectorOrPartner (`record_key`).
+    Identity: LicenceNumber + OCAddress + TransportManager + DirectorOrPartner (`record_key`).
     A change to any column closes the current version (valid_to, is_current=false) and inserts
     a new one. Records that disappear from their source file are closed.
     """
