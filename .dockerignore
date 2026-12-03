@@ -1,0 +1,18 @@
+# Keep secrets, state and local clutter out of the build context.
+.env
+.env.*
+*.env
+*.token
+logs/
+reports/
+.git/
+.github/
+setup_scripts/
+tests/
+**/__pycache__/
+**/*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+*.md
+adada/

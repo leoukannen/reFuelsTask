@@ -143,3 +143,39 @@ Answers longer than 400 characters keep only their last 400 characters.
 **Answer:**
 
 > Snowflake auth now uses a programmatic access token. Both setup scripts prompt for it (hidden) and save it to the gitignored snowflake.token, mounted at /run/secrets/snowflake_token. SNOWFLAKE_PASSWORD removed; account, user, role, etc. stay in .env since a PAT still needs them. Fixed a hang in hidden .bat prompts with piped input. README and PREREQUISITES updated.
+
+---
+
+## 10. 2026-12-03 14:15:44 +0100
+
+**Prompt:**
+
+> write prerequisites_check.bat and .sh which will attempt to use the logins and tokens to ensure they work, call these files from prerequisites.bat/sh after they are done
+
+**Answer:**
+
+> Added setup_scripts/prerequisites_check.sh and .bat. They check that Docker runs, the stored GHCR login is valid, .env is complete, and the Snowflake token authenticates (SQL API query; token only in a header). Both prerequisites scripts call them at the end. Tested offline with stand-ins and a local mock API; not yet run against real Snowflake. PREREQUISITES.md documents it.
+
+---
+
+## 11. 2026-12-03 14:21:14 +0100
+
+**Prompt:**
+
+> have prerequisites.bat not re-prompt for a token if one exists, same with all others. In fact combine prerequisites and prerequisites_check into one again, each step will try to authenticate using what is available and prompt when there is nothing available or a check fails
+
+**Answer:**
+
+> Merged prerequisites_check into prerequisites.sh/.bat (check scripts deleted). Each step now tries what exists first (stored GHCR login, .env values, snowflake.token) and prompts only if it is missing or fails: 401 asks for a new token, 422 for role/warehouse, unreachable host for the account. Re-runs ask nothing. Tested offline with stand-ins and a mock API. PREREQUISITES.md updated.
+
+---
+
+## 12. 2026-12-03 14:32:16 +0100
+
+**Prompt:**
+
+> Create the dockerfiles, .yaml, and python SRC for runtimes A B and C; to test you may use the live enviroment as accessible via the .token files and the .env
+
+**Answer:**
+
+> Added Dockerfile, docker-compose.yaml, release.yaml (tests, then a no-cache build pushed to GHCR) and src/refuels: A uses dlt plus a history merge, C builds Snowflake tables from the models, B uses PUT/COPY/MERGE with per-row tracking. Live run: 179,314 rows to PostgreSQL and Snowflake, counts match. Fixed: SNOWFLAKE_USER must be the login name (prerequisites now sync it). 17 tests pass.

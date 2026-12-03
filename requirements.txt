@@ -1,0 +1,7 @@
+# Runtime dependencies of the Python container (pinned for reproducible builds).
+dlt[postgres]==1.33.0
+SQLAlchemy==2.1.9
+alembic==1.20.1
+psycopg2-binary==2.9.13
+requests==2.34.2
+snowflake-connector-python==5.2.0

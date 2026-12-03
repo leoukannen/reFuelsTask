@@ -16,8 +16,9 @@ The project consists of two primary Dockerized services, orchestrated with Docke
 
 ### 0. Foreword
 - Idempotency all around. The only unskippable step on the Python runtime (sections 2 and 5) is checking the update date of every CSV published on the dataset, on every execution.
-- The update dates are read from the data.gov.uk CKAN API using plain HTTP (`requests`). No Selenium or HTML scraping is used.
-- A CSV is downloaded only if its update date has changed since the last run. Otherwise it is skipped.
+- The data.gov.uk CKAN API (`package_show`) lists the dataset's CSV files, using plain HTTP (`requests`). No Selenium or HTML scraping is used.
+- CKAN's own `last_modified` field is empty for this dataset, so each file's update date comes from its HTTP `Last-Modified` and `ETag` headers (a `HEAD` request to the file host).
+- A CSV is downloaded only if those headers changed since the last run. After download, a SHA-256 of the content confirms the change; if the content is identical, the file is skipped too.
 - All application state (last-seen update dates, Snowflake send tracking, quarantine, etc.) is persisted in PostgreSQL.
 - Script and command names (A/`intake`, C/`snowflake-setup`, B/`upload`) are defined in section 2.
 
@@ -59,9 +60,34 @@ If A fails, C and B still run, so rows stored earlier can still be sent. If C fa
 - **Record identity / deduplication key:** `LicenceNumber` + `OperatorName` + `TransportManager` + `DirectorOrPartner`.
 - **Validation:** rows that fail validation are written to a quarantine table in PostgreSQL. Every quarantined item is also logged to `warnings.log`.
 
+PostgreSQL tables (schema `refuels`, defined in `src/refuels/db/models.py`, migrations in `migrations/versions/`):
+
+| Table | Contents |
+|---|---|
+| `source_file` | One row per CSV: URL, last seen `Last-Modified` / `ETag`, content SHA-256, row counts, last check and load times. |
+| `licence_record` | Licence records with full history (type-2): each version has `valid_from`, `valid_to` and `is_current`. A changed record gets its current version closed and a new version inserted. A record that disappears from its file is closed. Only one current version per record key (enforced by a partial unique index). Forwarded to Snowflake. |
+| `quarantine` | Rows that failed validation: the raw row (JSON), the reasons, file, line and load. |
+| `snowflake_upload` | Per-row upload tracking owned by script B: what was sent (a fingerprint of the row's state) and when. |
+
+Validation rules, applied per row:
+- Required columns: non-empty.
+- Integer columns: whole numbers ≥ 0.
+- `ContinuationDate`: `YYYY-MM-DD`.
+- Lengths: within the column sizes.
+- `LicenceNumber`: two letters followed by digits.
+- Row shape: no missing or extra fields.
+
+Within a file, identical rows for the same record key are de-duplicated, with a warning count. Differing rows for the same key are ambiguous, so they are all quarantined. A file whose header doesn't match the expected columns is rejected as a whole, logged to `errors.log`, and retried next run.
+
+#### How the scripts work
+- **A (intake):** for each changed file, a [dlt](https://dlthub.com/) pipeline loads the validated snapshot into the staging table `refuels_staging.licence_snapshot` (dlt-managed, replaced on each load). One PostgreSQL transaction then merges it into `licence_record` (close changed or removed versions, insert new ones), stores quarantined rows and updates `source_file`. Files are processed independently: one failing file doesn't block the others.
+- **C (snowflake-setup):** inspects Snowflake with `SHOW` commands (warehouse, database, schema, columns). If everything exists it stops there. Otherwise it creates only what's missing: tables from the SQLAlchemy models marked `info={"snowflake": True}`, with types mapped from the models, and missing columns are added.
+- **B (upload):** selects rows that are unsent or changed since sending, in batches of 50,000. Each batch goes to a CSV, then a `PUT` to a session-scoped temporary table, then `COPY`, then a `MERGE` on `ID` into the target table. Only then are the rows marked as sent in PostgreSQL. If a run is interrupted, the unmarked rows are re-sent next time, and the `MERGE` makes that safe.
+
 ### 3. CI/CD
 - Via GitHub Actions. Publishing a tag matching `v[0-9]{1,2}.[0-9]{1,2}` (lowercase `v`, `v0.0` to `v99.99`) triggers the workflow.
-- The workflow rebuilds the Python runtime image from scratch (Dockerfile) and pushes it to GHCR.
+- Workflow: `.github/workflows/release.yaml`. GitHub tag filters are globs, not regexes, so the pattern is written as four globs (`v[0-9].[0-9]`, `v[0-9].[0-9][0-9]`, `v[0-9][0-9].[0-9]`, `v[0-9][0-9].[0-9][0-9]`).
+- It first runs the unit tests (`pytest`). It then rebuilds the Python runtime image from scratch (no cache, fresh base image) and pushes it to GHCR as `ghcr.io/leoukannen/refuelstask:<tag>` and `:latest`.
 - The workflow YAML holds all required build information. The host only has to `docker pull` before every run.
 - PostgreSQL is not rebuilt. Migrations are applied by the Python runtime when it starts.
 - Any computer with access to the repository (and GHCR) should be able to run the pipeline.
@@ -82,6 +108,7 @@ If A fails, C and B still run, so rows stored earlier can still be sent. If C fa
 
 ### 6. Snowflake (scripts C and B)
 - The target is a real Snowflake account (a free trial for this assignment). Connection settings (account, user, role, warehouse, database, schema) are environment variables in `.env`. Authentication uses a programmatic access token read from `/run/secrets/snowflake_token` (see section 4).
+- `SNOWFLAKE_USER` must be the user's **login name** (`LOGIN_NAME`, which may be an email address), not its user name. Snowflake rejects the token at login otherwise. The prerequisites scripts keep it in sync automatically.
 - Data persistence (A) and the Snowflake scripts (C, B) know nothing about each other. They only share the PostgreSQL tables.
 - **Script C (setup)** creates the Snowflake database, schema and tables from the Alembic models. Running it again changes nothing if everything already exists.
 - **Script B (upload)** assumes the setup is in place. If a required Snowflake object is missing, it logs an error to `errors.log`, sends nothing and marks nothing as sent.
@@ -108,7 +135,7 @@ If A fails, C and B still run, so rows stored earlier can still be sent. If C fa
 Before the first run, follow **[PREREQUISITES.md](PREREQUISITES.md)**. It covers Docker, logging in to GHCR, `.env`, and the setup scripts that automate all of it.
 
 ### Run everything (A → C → B)
-This is what the scheduled scripts in `setup_scripts/` do:
+This is what the scheduled launch scripts will do (the launch scripts themselves aren't written yet):
 ```sh
 docker compose pull
 docker compose run --rm app
@@ -147,6 +174,10 @@ docker run --rm `
   ghcr.io/leoukannen/refuelstask:latest intake   # or snowflake-setup / upload / all
 ```
 
+To build the image locally instead of pulling it from GHCR, for example before the first release tag, run `docker compose build`.
+
+To run the unit tests locally: `pip install -r requirements-dev.txt && pytest`.
+
 Examples:
 | Goal | Command argument |
 |---|---|
@@ -158,6 +189,23 @@ Examples:
 When you're done, stop PostgreSQL. The data stays in the volume:
 ```sh
 docker compose down
+```
+
+## Project layout
+
+```
+Dockerfile, docker-compose.yaml     runtime image and the two services
+.github/workflows/release.yaml      CI/CD (tests, build, push to GHCR)
+alembic.ini, migrations/            PostgreSQL schema migrations (Alembic)
+requirements*.txt, pytest.ini       pinned dependencies, test config
+src/refuels/
+  __main__.py                       CLI: all | intake | snowflake-setup | upload
+  config.py, logging_setup.py       environment configuration, log files
+  db/models.py, db/engine.py        SQLAlchemy models, engine, migrations at startup
+  intake/                           script A: ckan.py, validate.py, pipeline.py (dlt + merge)
+  snowflake/                        scripts C and B: destination.py, setup.py, upload.py
+tests/                              unit tests (validation, Snowflake DDL/CSV)
+setup_scripts/                      prerequisites.bat / prerequisites.sh
 ```
 
 ## Development Principles

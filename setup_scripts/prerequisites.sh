@@ -1,37 +1,98 @@
 #!/usr/bin/env bash
-# Sets up everything needed before the pipeline can run (Linux / macOS).
-# Same steps as prerequisites.bat:
-#   1. Check Docker and Docker Compose are installed and running.
-#   2. Optionally log in to GHCR.
-#   3. Create or complete .env from .env.example, prompting for values.
-#   4. Store the Snowflake programmatic access token in ./snowflake.token.
-#   5. Create the logs/ and reports/ folders.
-# Safe to re-run: existing .env values and the token are kept unless you choose to replace them.
+# Sets up and verifies everything needed before the pipeline can run (Linux / macOS).
+# Same steps as prerequisites.bat. Each step first tries what is already available
+# and only prompts when something is missing or a check fails:
+#   1. Docker engine running and Docker Compose v2 available.
+#   2. ghcr.io login: uses stored Docker credentials; prompts for username/token only if they don't work.
+#   3. .env: keeps every existing value; prompts only for keys from .env.example that are missing or empty.
+#   4. Snowflake: authenticates with ./snowflake.token and the .env settings (SQL API query);
+#      prompts for a new token / account / role / warehouse only for what fails.
+#   5. Creates the logs/ and reports/ folders.
+# Safe to re-run at any time: with everything in place, it asks nothing and just verifies.
+# Exit code 0 = all steps passed, 1 = at least one failed.
 
-set -euo pipefail
+set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ENV_FILE="$ROOT/.env"
 EXAMPLE_FILE="$ROOT/.env.example"
 TOKEN_FILE="$ROOT/snowflake.token"
-
+IMAGE="${REFUELS_IMAGE:-ghcr.io/leoukannen/refuelstask:latest}"
 MAX_ATTEMPTS=3
 
-no_input() { # Input ended (stdin closed) or too many invalid answers: never loop forever.
-    echo "$1 Aborting." >&2
-    exit 1
+TMP_DIR="$(mktemp -d)"
+chmod 700 "$TMP_DIR"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+FAILURES=0
+pass()  { echo "  [PASS] $1"; }
+warn()  { echo "  [WARN] $1"; }
+fail()  { echo "  [FAIL] $1"; FAILURES=$((FAILURES + 1)); }
+abort() { echo "  [FAIL] $1 Aborting." >&2; exit 1; } # input ended: never loop forever
+
+# prompt_value VAR LABEL [DEFAULT] [HIDDEN=0|1]  -> sets VAR; at most MAX_ATTEMPTS tries
+prompt_value() {
+    local __var="$1" __label="$2" __default="${3:-}" __hidden="${4:-0}" __value="" __attempt=0
+    while [ -z "$__value" ]; do
+        __attempt=$((__attempt + 1))
+        [ "$__attempt" -gt "$MAX_ATTEMPTS" ] && abort "No value for $__label after $MAX_ATTEMPTS attempts."
+        if [ "$__hidden" = "1" ]; then
+            read -r -s -p "  $__label (hidden): " __value || abort "No input available."
+            echo
+        elif [ -n "$__default" ]; then
+            read -r -p "  $__label [$__default]: " __value || abort "No input available."
+            __value="${__value:-$__default}"
+        else
+            read -r -p "  $__label: " __value || abort "No input available."
+        fi
+        [ -z "$__value" ] && echo "  A value is required."
+    done
+    printf -v "$__var" '%s' "$__value"
 }
 
-ask_yes_no() { # $1 = question; returns 0 for yes
-    local answer attempt
-    for ((attempt = 1; attempt <= MAX_ATTEMPTS; attempt++)); do
-        read -r -p "$1 [y/n]: " answer || no_input "No input available."
-        case "$answer" in
-            [Yy]*) return 0 ;;
-            [Nn]*) return 1 ;;
-        esac
-    done
-    no_input "No valid answer after $MAX_ATTEMPTS attempts."
+is_secret_key() { [[ "$1" =~ PASSWORD|TOKEN|SECRET ]]; }
+
+env_get() { # KEY -> value from .env (empty if missing)
+    [ -f "$ENV_FILE" ] || return 0
+    grep -m1 "^$1=" "$ENV_FILE" | cut -d= -f2- | tr -d '\r'
+}
+
+env_set() { # KEY VALUE -> replaces the key's line in .env, or appends it
+    local key="$1" value="$2" line found=0 tmp="$ENV_FILE.tmp"
+    (umask 077 && : > "$tmp")
+    if [ -f "$ENV_FILE" ]; then
+        while IFS= read -r line || [ -n "$line" ]; do
+            line="${line%$'\r'}"
+            if [[ "$line" == "$key="* ]]; then
+                [ "$found" -eq 0 ] && printf '%s=%s\n' "$key" "$value" >> "$tmp"
+                found=1
+            else
+                printf '%s\n' "$line" >> "$tmp"
+            fi
+        done < "$ENV_FILE"
+    fi
+    [ "$found" -eq 0 ] && printf '%s=%s\n' "$key" "$value" >> "$tmp"
+    mv "$tmp" "$ENV_FILE"
+    if [[ "$value" == *'$'* ]]; then
+        warn "$key contains '\$', which Docker Compose may interpolate."
+    fi
+}
+
+prompt_env() { # KEY -> prompts (default = current value or .env.example default) and saves
+    local key="$1" default hidden=0 new
+    default="$(env_get "$key")"
+    [ -z "$default" ] && default="$(grep -m1 "^$key=" "$EXAMPLE_FILE" | cut -d= -f2- | tr -d '\r')"
+    is_secret_key "$key" && { hidden=1; default=""; }
+    prompt_value new "$key" "$default" "$hidden"
+    env_set "$key" "$new"
+}
+
+save_token() { # prompts for the Snowflake token and writes it (owner-only, no newline)
+    local token
+    echo "  Generate one in Snowsight: your profile > Settings > Authentication > Programmatic access tokens."
+    prompt_value token "Snowflake programmatic access token" "" 1
+    (umask 077 && printf '%s' "$token" > "$TOKEN_FILE")
+    echo "  Token saved to snowflake.token (gitignored)."
 }
 
 echo "== ReFuels prerequisites =="
@@ -39,140 +100,222 @@ echo "Project root: $ROOT"
 echo
 
 # --- 1. Docker ---------------------------------------------------------------
-echo "[1/5] Checking Docker..."
+echo "[1/5] Docker"
+DOCKER_OK=0
 if ! command -v docker >/dev/null 2>&1; then
-    echo "Docker is not installed. Install it from https://docs.docker.com/get-docker/ and re-run this script." >&2
-    exit 1
+    fail "Docker is not installed. Install it from https://docs.docker.com/get-docker/ and re-run."
+else
+    attempt=0
+    until docker info >/dev/null 2>&1; do
+        attempt=$((attempt + 1))
+        if [ "$attempt" -gt "$MAX_ATTEMPTS" ]; then
+            fail "Docker is still not running after $MAX_ATTEMPTS retries."
+            break
+        fi
+        read -r -p "  Docker is installed but not running. Start it, then press Enter to retry..." _ \
+            || abort "No input available."
+    done
+    if docker info >/dev/null 2>&1; then
+        pass "Docker engine is running."
+        if docker compose version >/dev/null 2>&1; then
+            pass "Docker Compose v2 is available."
+            DOCKER_OK=1
+        else
+            fail "Docker Compose v2 ('docker compose') is not available. Install the Compose plugin."
+        fi
+    fi
 fi
-docker_attempt=0
-until docker info >/dev/null 2>&1; do
-    docker_attempt=$((docker_attempt + 1))
-    [ "$docker_attempt" -gt "$MAX_ATTEMPTS" ] && no_input "Docker is still not running after $MAX_ATTEMPTS retries."
-    read -r -p "Docker is installed but not running. Start it, then press Enter to retry (Ctrl+C to abort)..." _ \
-        || no_input "No input available."
-done
-if ! docker compose version >/dev/null 2>&1; then
-    echo "Docker Compose v2 ('docker compose') is not available. Install the Compose plugin and re-run." >&2
-    exit 1
-fi
-echo "Docker and Docker Compose are ready."
 echo
 
-# --- 2. GHCR login -----------------------------------------------------------
+# --- 2. GHCR -----------------------------------------------------------------
 echo "[2/5] GitHub Container Registry (ghcr.io)"
-if ask_yes_no "Log in to ghcr.io now? (needed once per machine to pull the runtime image)"; then
-    read -r -p "GitHub username: " gh_user || no_input "No input available."
-    read -r -s -p "GitHub token with read:packages (hidden): " gh_token || no_input "No input available."
-    echo
-    if ! printf '%s' "$gh_token" | docker login ghcr.io -u "$gh_user" --password-stdin; then
-        echo "GHCR login failed. Re-run this script to try again." >&2
-        exit 1
+if [ "$DOCKER_OK" -ne 1 ]; then
+    fail "Skipped: Docker is not available."
+else
+    GHCR_OK=0
+    # With no stdin, 'docker login' re-validates stored credentials instead of prompting.
+    if docker login ghcr.io </dev/null >"$TMP_DIR/login.out" 2>&1; then
+        pass "Stored ghcr.io credentials are valid."
+        GHCR_OK=1
+    else
+        echo "  No working stored ghcr.io login. Log in with a GitHub token that has read:packages."
+        for ((attempt = 1; attempt <= MAX_ATTEMPTS; attempt++)); do
+            prompt_value gh_user "GitHub username"
+            prompt_value gh_token "GitHub token" "" 1
+            if printf '%s' "$gh_token" | docker login ghcr.io -u "$gh_user" --password-stdin >"$TMP_DIR/login.out" 2>&1; then
+                pass "Logged in to ghcr.io as $gh_user."
+                GHCR_OK=1
+                break
+            fi
+            echo "  Login failed: $(tail -1 "$TMP_DIR/login.out")"
+        done
+        unset gh_token
+        [ "$GHCR_OK" -eq 1 ] || fail "Could not log in to ghcr.io after $MAX_ATTEMPTS attempts."
     fi
-    unset gh_token
+    if [ "$GHCR_OK" -eq 1 ]; then
+        if docker manifest inspect "$IMAGE" >/dev/null 2>"$TMP_DIR/manifest.err"; then
+            pass "Runtime image $IMAGE is reachable."
+        else
+            warn "Runtime image $IMAGE is not reachable yet (not published, or no access)."
+        fi
+    fi
 fi
 echo
 
 # --- 3. .env -----------------------------------------------------------------
 echo "[3/5] Environment file (.env)"
 if [ ! -f "$EXAMPLE_FILE" ]; then
-    echo "Missing $EXAMPLE_FILE" >&2
-    exit 1
-fi
-
-if [ -f "$ENV_FILE" ]; then
-    if ask_yes_no ".env already exists. Recreate it from scratch? (n = keep values, only fill in missing ones)"; then
-        cp "$ENV_FILE" "$ENV_FILE.bak"
-        echo "Old file backed up to .env.bak"
-        : > "$ENV_FILE"
-    fi
+    fail "Missing $EXAMPLE_FILE"
 else
-    : > "$ENV_FILE"
-fi
-chmod 600 "$ENV_FILE"
-
-# Make sure appended lines start on a new line.
-if [ -s "$ENV_FILE" ] && [ -n "$(tail -c1 "$ENV_FILE")" ]; then
-    echo >> "$ENV_FILE"
-fi
-
-# Read .env.example on fd 3 so prompts can still read from the terminal.
-while IFS= read -r -u 3 line || [ -n "$line" ]; do
-    line="${line%$'\r'}"
-    case "$line" in ''|'#'*) continue ;; esac
-
-    key="${line%%=*}"
-    default="${line#*=}"
-
-    # Skip keys that already have a value.
-    if grep -Eq "^${key}=.+" "$ENV_FILE"; then
-        echo "  $key: already set, keeping it"
-        continue
-    fi
-
-    value=""
-    attempt=0
-    while [ -z "$value" ]; do
-        attempt=$((attempt + 1))
-        [ "$attempt" -gt "$MAX_ATTEMPTS" ] && no_input "No value for $key after $MAX_ATTEMPTS attempts."
-        if [[ "$key" =~ PASSWORD|TOKEN|SECRET ]]; then
-            read -r -s -p "  $key (hidden): " value || no_input "No input available."
-            echo
-        elif [ -n "$default" ]; then
-            read -r -p "  $key [$default]: " value || no_input "No input available."
+    [ -f "$ENV_FILE" ] || (umask 077 && : > "$ENV_FILE")
+    kept=0
+    entered=0
+    # Read .env.example on fd 3 so prompts can still read from the terminal.
+    while IFS= read -r -u 3 line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        case "$line" in ''|'#'*) continue ;; esac
+        key="${line%%=*}"
+        if [ -n "$(env_get "$key")" ]; then
+            kept=$((kept + 1))
         else
-            read -r -p "  $key: " value || no_input "No input available."
+            prompt_env "$key"
+            entered=$((entered + 1))
         fi
-        value="${value:-$default}"
-        [ -z "$value" ] && echo "  A value is required."
-    done
-    if [[ "$value" == *'$'* ]]; then
-        echo "  Warning: the value contains '\$', which Docker Compose may interpolate."
+    done 3< "$EXAMPLE_FILE"
+    pass ".env is complete ($kept kept, $entered entered)."
+    if grep -q '^SNOWFLAKE_PASSWORD=' "$ENV_FILE"; then
+        warn ".env still contains SNOWFLAKE_PASSWORD. It is no longer used; remove it."
     fi
-
-    # Drop an existing empty "KEY=" line before writing the new value.
-    if grep -q "^${key}=$" "$ENV_FILE"; then
-        grep -v "^${key}=$" "$ENV_FILE" > "$ENV_FILE.tmp" || true
-        mv "$ENV_FILE.tmp" "$ENV_FILE"
-        chmod 600 "$ENV_FILE"
-    fi
-    printf '%s=%s\n' "$key" "$value" >> "$ENV_FILE"
-done 3< "$EXAMPLE_FILE"
-echo ".env is complete."
-if grep -q '^SNOWFLAKE_PASSWORD=' "$ENV_FILE"; then
-    echo "  Warning: .env still contains SNOWFLAKE_PASSWORD. It is no longer used; remove it."
 fi
 echo
 
-# --- 4. Snowflake programmatic access token ----------------------------------
-echo "[4/5] Snowflake programmatic access token"
-if [ -d "$TOKEN_FILE" ]; then
-    echo "snowflake.token is a directory (Docker creates one when the file is missing at mount time). Delete it and re-run." >&2
-    exit 1
-fi
-if [ -s "$TOKEN_FILE" ] && ! ask_yes_no "snowflake.token already exists. Replace it? (e.g. the token expired)"; then
-    echo "Keeping the existing token."
-else
-    echo "Generate a token in Snowsight: your profile > Settings > Authentication > Programmatic access tokens."
-    token=""
-    attempt=0
-    while [ -z "$token" ]; do
-        attempt=$((attempt + 1))
-        [ "$attempt" -gt "$MAX_ATTEMPTS" ] && no_input "No token after $MAX_ATTEMPTS attempts."
-        read -r -s -p "  Snowflake programmatic access token (hidden): " token || no_input "No input available."
-        echo
-        [ -z "$token" ] && echo "  A token is required."
-    done
-    # Owner-only permissions; no trailing newline.
-    (umask 077 && printf '%s' "$token" > "$TOKEN_FILE")
+# --- 4. Snowflake --------------------------------------------------------------
+echo "[4/5] Snowflake (programmatic access token)"
+
+sf_query() { # [STATEMENT] -> sets SF_STATUS, SF_MESSAGE, SF_ROW, SF_HOST (full response in $TMP_DIR/sf.json)
+    local statement="${1:-SELECT CURRENT_USER(), CURRENT_ROLE(), CURRENT_WAREHOUSE()}"
+    local account role warehouse body token
+    account="$(env_get SNOWFLAKE_ACCOUNT)"
+    role="$(env_get SNOWFLAKE_ROLE)"
+    warehouse="$(env_get SNOWFLAKE_WAREHOUSE)"
+    # Account identifiers may use '_', which is not valid in hostnames.
+    SF_HOST="$(printf '%s' "$account" | tr '[:upper:]' '[:lower:]' | tr '_' '-').snowflakecomputing.com"
+
+    # Pass the token via a header file so it never appears in the process list.
+    token="$(tr -d '\r\n' < "$TOKEN_FILE")"
+    (umask 077 && printf 'Authorization: Bearer %s\n' "$token" > "$TMP_DIR/auth.hdr")
     unset token
-    echo "Token saved to snowflake.token (gitignored)."
+
+    # JSON-escape backslashes and double quotes in the statement.
+    statement="$(printf '%s' "$statement" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"
+    body="{\"statement\":\"$statement\",\"timeout\":60"
+    [ -n "$role" ] && body="$body,\"role\":\"$role\""
+    [ -n "$warehouse" ] && body="$body,\"warehouse\":\"$warehouse\""
+    body="$body}"
+
+    : > "$TMP_DIR/sf.json"
+    SF_STATUS="$(curl -sS --max-time 60 -o "$TMP_DIR/sf.json" -w '%{http_code}' \
+        -X POST "https://$SF_HOST/api/v2/statements" \
+        -H @"$TMP_DIR/auth.hdr" \
+        -H 'X-Snowflake-Authorization-Token-Type: PROGRAMMATIC_ACCESS_TOKEN' \
+        -H 'Content-Type: application/json' \
+        -H 'Accept: application/json' \
+        -H 'User-Agent: refuels-prerequisites/1.0' \
+        -d "$body" 2>"$TMP_DIR/curl.err")" || SF_STATUS="000"
+    rm -f "$TMP_DIR/auth.hdr"
+    SF_MESSAGE="$(sed -n 's/.*"message" *: *"\([^"]*\)".*/\1/p' "$TMP_DIR/sf.json" | head -1)"
+    [ "$SF_STATUS" = "000" ] && SF_MESSAGE="$(head -1 "$TMP_DIR/curl.err")"
+    # First data row, e.g. "data" : [ ["jdoe","SYSADMIN","COMPUTE_WH"] ] -> "jdoe","SYSADMIN","COMPUTE_WH"
+    SF_ROW="$(tr -d '\r\n' < "$TMP_DIR/sf.json" | grep -o '"data" *: *\[ *\[[^]]*\]' | head -1 | sed 's/.*\[ *\[\(.*\)\]/\1/')"
+}
+
+if ! command -v curl >/dev/null 2>&1; then
+    fail "curl is required for this step but is not installed."
+elif [ -z "$(env_get SNOWFLAKE_ACCOUNT)" ] || [ -z "$(env_get SNOWFLAKE_USER)" ]; then
+    fail "SNOWFLAKE_ACCOUNT and SNOWFLAKE_USER must be set in .env (step 3)."
+else
+    if [ -d "$TOKEN_FILE" ]; then
+        # Docker creates a directory when the file is missing at mount time.
+        if rmdir "$TOKEN_FILE" 2>/dev/null; then
+            echo "  Removed an empty snowflake.token directory left by a Docker mount."
+        else
+            abort "snowflake.token is a non-empty directory. Delete it and re-run."
+        fi
+    fi
+    if [ ! -s "$TOKEN_FILE" ]; then
+        echo "  No token found in snowflake.token."
+        save_token
+    fi
+
+    SF_OK=0
+    for ((attempt = 1; attempt <= MAX_ATTEMPTS; attempt++)); do
+        sf_query
+        case "$SF_STATUS" in
+            200|202)
+                pass "Token authenticated against $SF_HOST${SF_ROW:+ (user, role, warehouse: $SF_ROW)}."
+                SF_OK=1
+                break
+                ;;
+            401|403)
+                echo "  Snowflake rejected the token (HTTP $SF_STATUS${SF_MESSAGE:+: $SF_MESSAGE})."
+                echo "  It may be wrong or expired, or the user may need a network policy."
+                [ "$attempt" -lt "$MAX_ATTEMPTS" ] && save_token
+                ;;
+            422)
+                echo "  The token works, but the session settings were rejected (HTTP 422${SF_MESSAGE:+: $SF_MESSAGE})."
+                if [ "$attempt" -lt "$MAX_ATTEMPTS" ]; then
+                    prompt_env SNOWFLAKE_ROLE
+                    prompt_env SNOWFLAKE_WAREHOUSE
+                fi
+                ;;
+            000)
+                echo "  Could not reach $SF_HOST${SF_MESSAGE:+ ($SF_MESSAGE)}."
+                echo "  Check the account identifier (orgname-accountname) and your network."
+                [ "$attempt" -lt "$MAX_ATTEMPTS" ] && prompt_env SNOWFLAKE_ACCOUNT
+                ;;
+            *)
+                echo "  Unexpected response from Snowflake (HTTP $SF_STATUS${SF_MESSAGE:+: $SF_MESSAGE})."
+                break
+                ;;
+        esac
+    done
+
+    if [ "$SF_OK" -eq 1 ]; then
+        # Drivers log in with the user's LOGIN_NAME, which can differ from its name (e.g. an
+        # email address). Keep SNOWFLAKE_USER in sync with the token owner's login name.
+        actual_user="$(printf '%s' "$SF_ROW" | cut -d, -f1 | tr -d '"')"
+        configured_user="$(env_get SNOWFLAKE_USER)"
+        login_name=""
+        if [ -n "$actual_user" ] && [[ "$actual_user" != *'"'* ]]; then
+            sf_query "DESCRIBE USER \"$actual_user\""
+            if [ "$SF_STATUS" = "200" ]; then
+                login_name="$(tr -d '\r\n' < "$TMP_DIR/sf.json" | grep -o '\[ *"LOGIN_NAME" *, *"[^"]*"' | head -1 | sed 's/.*"\([^"]*\)"$/\1/')"
+            fi
+        fi
+        if [ -z "$login_name" ]; then
+            warn "Could not read the token owner's login name; SNOWFLAKE_USER left unchanged. It must be the LOGIN_NAME."
+        elif [ "$(printf '%s' "$login_name" | tr '[:lower:]' '[:upper:]')" != "$(printf '%s' "$configured_user" | tr '[:lower:]' '[:upper:]')" ]; then
+            env_set SNOWFLAKE_USER "$login_name"
+            warn "SNOWFLAKE_USER did not match the token owner's login name. Updated .env."
+        else
+            pass "SNOWFLAKE_USER matches the token owner's login name."
+        fi
+    else
+        fail "Could not authenticate to Snowflake. Fix the issue above and re-run."
+    fi
 fi
 echo
 
 # --- 5. Host folders ---------------------------------------------------------
-echo "[5/5] Creating logs/ and reports/..."
-mkdir -p "$ROOT/logs" "$ROOT/reports"
+echo "[5/5] Host folders"
+mkdir -p "$ROOT/logs" "$ROOT/reports" && pass "logs/ and reports/ exist."
 echo
 
-echo "All prerequisites are in place."
-echo "Next: run the pipeline (see README, 'Usage')."
+# --- Summary -----------------------------------------------------------------
+if [ "$FAILURES" -eq 0 ]; then
+    echo "All prerequisites are in place."
+    echo "Next: run the pipeline (see README, 'Usage')."
+    exit 0
+fi
+echo "$FAILURES step(s) failed (see above). Fix them and re-run setup_scripts/prerequisites.sh." >&2
+exit 1

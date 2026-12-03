@@ -1,136 +1,316 @@
 @echo off
-rem Sets up everything needed before the pipeline can run (Windows).
-rem Same steps as prerequisites.sh:
-rem   1. Check Docker and Docker Compose are installed and running.
-rem   2. Optionally log in to GHCR.
-rem   3. Create or complete .env from .env.example, prompting for values.
-rem   4. Store the Snowflake programmatic access token in .\snowflake.token.
-rem   5. Create the logs\ and reports\ folders.
-rem Safe to re-run: existing .env values and the token are kept unless you choose to replace them.
-rem Hidden input and file writes go through PowerShell, which ships with Windows,
-rem so passwords containing characters that cmd treats as special are handled safely.
+rem Sets up and verifies everything needed before the pipeline can run (Windows).
+rem Same steps as prerequisites.sh. Each step first tries what is already available
+rem and only prompts when something is missing or a check fails:
+rem   1. Docker engine running and Docker Compose v2 available.
+rem   2. ghcr.io login: uses stored Docker credentials; prompts for username/token only if they don't work.
+rem   3. .env: keeps every existing value; prompts only for keys from .env.example that are missing or empty.
+rem   4. Snowflake: authenticates with .\snowflake.token and the .env settings (SQL API query);
+rem      prompts for a new token / account / role / warehouse only for what fails.
+rem   5. Creates the logs\ and reports\ folders.
+rem Safe to re-run at any time: with everything in place, it asks nothing and just verifies.
+rem Exit code 0 = all steps passed, 1 = at least one failed.
+rem
+rem The logic is PowerShell (ships with Windows) embedded below this batch header:
+rem it handles hidden input and values with characters cmd treats as special.
 
-setlocal DisableDelayedExpansion
+setlocal
+set "SELF=%~f0"
+for %%I in ("%~dp0..") do set "REFUELS_ROOT=%%~fI"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$c = [IO.File]::ReadAllText($env:SELF); $m = '#' + '__POWERSHELL__'; Invoke-Expression $c.Substring($c.IndexOf($m)); exit $LASTEXITCODE"
+set "RC=%errorlevel%"
+endlocal & exit /b %RC%
 
-for %%I in ("%~dp0..") do set "ROOT=%%~fI"
-set "ENVFILE=%ROOT%\.env"
-set "EXAMPLE=%ROOT%\.env.example"
-set "TOKENFILE=%ROOT%\snowflake.token"
+#__POWERSHELL__
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-echo == ReFuels prerequisites ==
-echo Project root: %ROOT%
-echo.
+$Root        = $env:REFUELS_ROOT
+$EnvFile     = Join-Path $Root '.env'
+$ExampleFile = Join-Path $Root '.env.example'
+$TokenFile   = Join-Path $Root 'snowflake.token'
+$Image       = if ($env:REFUELS_IMAGE) { $env:REFUELS_IMAGE } else { 'ghcr.io/leoukannen/refuelstask:latest' }
+$MaxAttempts = 3
+$script:Failures = 0
+$TmpOut = Join-Path $env:TEMP ("refuels_prereq_{0}.txt" -f [guid]::NewGuid())
 
-rem --- 1. Docker ---------------------------------------------------------------
-echo [1/5] Checking Docker...
-where docker >nul 2>&1
-if errorlevel 1 (
-    echo Docker is not installed. Install Docker Desktop from https://docs.docker.com/get-docker/ and re-run this script.
-    exit /b 1
-)
-set /a DOCKER_ATTEMPT=0
-:wait_docker
-docker info >nul 2>&1
-if not errorlevel 1 goto docker_running
-set /a DOCKER_ATTEMPT+=1
-if %DOCKER_ATTEMPT% GTR 3 (
-    echo Docker is still not running after 3 retries. Aborting.
-    exit /b 1
-)
-set /p "_=Docker is installed but not running. Start Docker Desktop, then press Enter to retry (Ctrl+C to abort)..."
-goto wait_docker
-:docker_running
-docker compose version >nul 2>&1
-if errorlevel 1 (
-    echo Docker Compose v2 ^('docker compose'^) is not available. Update Docker Desktop and re-run.
-    exit /b 1
-)
-echo Docker and Docker Compose are ready.
-echo.
+function Pass([string]$m) { Write-Host "  [PASS] $m" }
+function Warn([string]$m) { Write-Host "  [WARN] $m" }
+function Fail([string]$m) { Write-Host "  [FAIL] $m"; $script:Failures++ }
+function Abort([string]$m) { Write-Host "  [FAIL] $m Aborting."; Remove-Item -LiteralPath $TmpOut -ErrorAction SilentlyContinue; exit 1 }
 
-rem --- 2. GHCR login -----------------------------------------------------------
-echo [2/5] GitHub Container Registry (ghcr.io)
-choice /c YN /m "Log in to ghcr.io now? (needed once per machine to pull the runtime image)"
-if errorlevel 2 goto after_login
-set /p "GHU=GitHub username: "
-powershell -NoProfile -Command "if ([Console]::IsInputRedirected) { $s = [Console]::In.ReadLine(); if ($null -eq $s) { Write-Host '  No input available. Aborting.'; exit 1 } } else { $s = Read-Host -AsSecureString 'GitHub token with read:packages (hidden)' }; if ($s -is [Security.SecureString]) { $t = [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($s)) } else { $t = [string]$s }; $t | docker login ghcr.io -u $env:GHU --password-stdin; exit $LASTEXITCODE"
-if errorlevel 1 (
-    echo GHCR login failed. Re-run this script to try again.
-    exit /b 1
-)
-:after_login
-echo.
+# Reads one line; hidden input when interactive. Never blocks forever on redirected input.
+function Read-Line([string]$Prompt, [bool]$Hidden) {
+    if ([Console]::IsInputRedirected) {
+        Write-Host -NoNewline "$($Prompt): "
+        $line = [Console]::In.ReadLine()
+        if ($null -eq $line) { Abort 'No input available.' }
+        Write-Host ''
+        return $line
+    }
+    if ($Hidden) {
+        $s = Read-Host -AsSecureString $Prompt
+        return [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($s))
+    }
+    return Read-Host $Prompt
+}
 
-rem --- 3. .env -----------------------------------------------------------------
-echo [3/5] Environment file (.env)
-if not exist "%EXAMPLE%" (
-    echo Missing %EXAMPLE%
-    exit /b 1
-)
-if not exist "%ENVFILE%" (
-    type nul > "%ENVFILE%"
-    goto fill_env
-)
-choice /c YN /m ".env already exists. Recreate it from scratch? (N = keep values, only fill in missing ones)"
-if errorlevel 2 goto fill_env
-copy /y "%ENVFILE%" "%ENVFILE%.bak" >nul
-echo Old file backed up to .env.bak
-type nul > "%ENVFILE%"
+# Prompts until non-empty, at most $MaxAttempts times. Enter accepts the default.
+function Prompt-Value([string]$Label, [string]$Default = '', [bool]$Hidden = $false) {
+    for ($i = 1; $i -le $MaxAttempts; $i++) {
+        if ($Hidden)      { $v = Read-Line "  $Label (hidden)" $true }
+        elseif ($Default) { $v = Read-Line "  $Label [$Default]" $false; if (-not $v) { $v = $Default } }
+        else              { $v = Read-Line "  $Label" $false }
+        if ($v) { return $v }
+        Write-Host '  A value is required.'
+    }
+    Abort "No value for $Label after $MaxAttempts attempts."
+}
 
-:fill_env
-set "FAILED="
-for /f "usebackq eol=# tokens=1,* delims==" %%A in ("%EXAMPLE%") do call :prompt_key "%%A" "%%B"
-if defined FAILED (
-    echo Failed to write .env
-    exit /b 1
-)
-echo .env is complete.
-findstr /b /c:"SNOWFLAKE_PASSWORD=" "%ENVFILE%" >nul 2>&1
-if not errorlevel 1 echo   Warning: .env still contains SNOWFLAKE_PASSWORD. It is no longer used; remove it.
-echo.
+function Is-SecretKey([string]$k) { return $k -match 'PASSWORD|TOKEN|SECRET' }
 
-rem --- 4. Snowflake programmatic access token ----------------------------------
-echo [4/5] Snowflake programmatic access token
-if exist "%TOKENFILE%\" (
-    echo snowflake.token is a directory ^(Docker creates one when the file is missing at mount time^). Delete it and re-run.
-    exit /b 1
-)
-set "HAVE_TOKEN="
-if exist "%TOKENFILE%" for %%F in ("%TOKENFILE%") do if %%~zF GTR 0 set "HAVE_TOKEN=1"
-if not defined HAVE_TOKEN goto ask_token
-choice /c YN /m "snowflake.token already exists. Replace it? (e.g. the token expired)"
-if errorlevel 2 (
-    echo Keeping the existing token.
-    goto after_token
-)
-:ask_token
-echo Generate a token in Snowsight: your profile ^> Settings ^> Authentication ^> Programmatic access tokens.
-powershell -NoProfile -Command "$n = 0; $t = ''; while (-not $t) { $n++; if ($n -gt 3) { Write-Host '  No token after 3 attempts. Aborting.'; exit 1 }; if ([Console]::IsInputRedirected) { $s = [Console]::In.ReadLine(); if ($null -eq $s) { Write-Host '  No input available. Aborting.'; exit 1 } } else { $s = Read-Host -AsSecureString '  Snowflake programmatic access token (hidden)' }; if ($s -is [Security.SecureString]) { $t = [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($s)) } else { $t = [string]$s }; if (-not $t) { Write-Host '  A token is required.' } }; [IO.File]::WriteAllText($env:TOKENFILE, $t); exit 0"
-if errorlevel 1 exit /b 1
-echo Token saved to snowflake.token (gitignored).
-:after_token
-echo.
+function Read-Lines([string]$path) {
+    if (Test-Path -LiteralPath $path -PathType Leaf) { return @([IO.File]::ReadAllLines($path)) }
+    return @()
+}
 
-rem --- 5. Host folders ---------------------------------------------------------
-echo [5/5] Creating logs\ and reports\...
-if not exist "%ROOT%\logs" mkdir "%ROOT%\logs"
-if not exist "%ROOT%\reports" mkdir "%ROOT%\reports"
-echo.
+function Env-Get([string]$Key, [string]$Path = $EnvFile) {
+    foreach ($line in (Read-Lines $Path)) {
+        if ($line.StartsWith("$Key=")) { return $line.Substring($Key.Length + 1).Trim() }
+    }
+    return ''
+}
 
-echo All prerequisites are in place.
-echo Next: run the pipeline (see README, 'Usage').
-endlocal
-exit /b 0
+# Replaces the key's line in .env (or appends it). Writes UTF-8 without BOM, LF endings.
+function Env-Set([string]$Key, [string]$Value) {
+    $out = New-Object System.Collections.Generic.List[string]
+    $found = $false
+    foreach ($line in (Read-Lines $EnvFile)) {
+        if ($line.StartsWith("$Key=")) {
+            if (-not $found) { $out.Add("$Key=$Value") }
+            $found = $true
+        } else { $out.Add($line) }
+    }
+    if (-not $found) { $out.Add("$Key=$Value") }
+    [IO.File]::WriteAllText($EnvFile, (($out -join "`n") + "`n"))
+    if ($Value.Contains('$')) { Warn "$Key contains a dollar sign, which Docker Compose may interpolate." }
+}
 
-rem ---------------------------------------------------------------------------
-rem :prompt_key KEY DEFAULT
-rem Keeps KEY if .env already has a value for it. Otherwise prompts (hidden for
-rem PASSWORD/TOKEN/SECRET keys), drops any empty "KEY=" line and writes KEY=value
-rem with LF line endings.
-:prompt_key
-if defined FAILED exit /b 0
-set "PK=%~1"
-set "PD=%~2"
-powershell -NoProfile -Command "$f = $env:ENVFILE; $k = $env:PK; $d = $env:PD; $lines = @(Get-Content -LiteralPath $f -ErrorAction SilentlyContinue); if ($lines -match ('^' + $k + '=.+')) { Write-Host ('  ' + $k + ': already set, keeping it'); exit 0 }; $v = ''; $n = 0; while (-not $v) { $n++; if ($n -gt 3) { Write-Host ('  No value for ' + $k + ' after 3 attempts. Aborting.'); exit 1 }; if ($k -match 'PASSWORD|TOKEN|SECRET') { if ([Console]::IsInputRedirected) { $s = [Console]::In.ReadLine(); if ($null -eq $s) { Write-Host '  No input available. Aborting.'; exit 1 } } else { $s = Read-Host -AsSecureString ('  ' + $k + ' (hidden)') }; if ($s -is [Security.SecureString]) { $v = [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($s)) } else { $v = [string]$s } } elseif ($d) { $v = Read-Host ('  ' + $k + ' [' + $d + ']') } else { $v = Read-Host ('  ' + $k) }; if (-not $v) { $v = $d }; if (-not $v) { Write-Host '  A value is required.' } }; if ($v.Contains([string][char]36)) { Write-Host '  Warning: the value contains a dollar sign, which Docker Compose may interpolate.' }; $keep = @($lines | Where-Object { $_ -ne ($k + '=') }); $keep += ($k + '=' + $v); [IO.File]::WriteAllText($f, (($keep -join [string][char]10) + [string][char]10)); exit 0"
-if errorlevel 1 set "FAILED=1"
-exit /b 0
+function Prompt-Env([string]$Key) {
+    $default = Env-Get $Key
+    if (-not $default) { $default = Env-Get $Key $ExampleFile }
+    $hidden = Is-SecretKey $Key
+    if ($hidden) { $default = '' }
+    Env-Set $Key (Prompt-Value $Key $default $hidden)
+}
+
+function Save-Token {
+    Write-Host '  Generate one in Snowsight: your profile > Settings > Authentication > Programmatic access tokens.'
+    $t = Prompt-Value 'Snowflake programmatic access token' '' $true
+    [IO.File]::WriteAllText($TokenFile, $t)
+    Write-Host '  Token saved to snowflake.token (gitignored).'
+}
+
+# Runs a command through cmd so stdin can be closed (<nul) and output captured to $TmpOut.
+function Run-Cmd([string]$CommandLine) {
+    cmd /c "$CommandLine >`"$TmpOut`" 2>&1 <nul"
+    return $LASTEXITCODE
+}
+
+Write-Host '== ReFuels prerequisites =='
+Write-Host "Project root: $Root"
+Write-Host ''
+
+# --- 1. Docker ---------------------------------------------------------------
+Write-Host '[1/5] Docker'
+$DockerOk = $false
+if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
+    Fail 'Docker is not installed. Install Docker Desktop from https://docs.docker.com/get-docker/ and re-run.'
+} else {
+    $running = (Run-Cmd 'docker info') -eq 0
+    for ($i = 1; -not $running -and $i -le $MaxAttempts; $i++) {
+        [void](Read-Line '  Docker is installed but not running. Start Docker Desktop, then press Enter to retry' $false)
+        $running = (Run-Cmd 'docker info') -eq 0
+    }
+    if (-not $running) {
+        Fail "Docker is still not running after $MaxAttempts retries."
+    } else {
+        Pass 'Docker engine is running.'
+        if ((Run-Cmd 'docker compose version') -eq 0) { Pass 'Docker Compose v2 is available.'; $DockerOk = $true }
+        else { Fail "Docker Compose v2 ('docker compose') is not available. Update Docker Desktop." }
+    }
+}
+Write-Host ''
+
+# --- 2. GHCR -----------------------------------------------------------------
+Write-Host '[2/5] GitHub Container Registry (ghcr.io)'
+if (-not $DockerOk) {
+    Fail 'Skipped: Docker is not available.'
+} else {
+    $ghcrOk = $false
+    # With no stdin, 'docker login' re-validates stored credentials instead of prompting.
+    if ((Run-Cmd 'docker login ghcr.io') -eq 0) {
+        Pass 'Stored ghcr.io credentials are valid.'
+        $ghcrOk = $true
+    } else {
+        Write-Host '  No working stored ghcr.io login. Log in with a GitHub token that has read:packages.'
+        for ($i = 1; $i -le $MaxAttempts; $i++) {
+            $user  = Prompt-Value 'GitHub username'
+            $token = Prompt-Value 'GitHub token' '' $true
+            $out = $token | docker login ghcr.io -u $user --password-stdin 2>&1 | Out-String
+            if ($LASTEXITCODE -eq 0) { Pass "Logged in to ghcr.io as $user."; $ghcrOk = $true; break }
+            Write-Host ('  Login failed: ' + (($out.Trim() -split "`n") | Select-Object -Last 1))
+        }
+        $token = $null
+        if (-not $ghcrOk) { Fail "Could not log in to ghcr.io after $MaxAttempts attempts." }
+    }
+    if ($ghcrOk) {
+        if ((Run-Cmd "docker manifest inspect $Image") -eq 0) { Pass "Runtime image $Image is reachable." }
+        else { Warn "Runtime image $Image is not reachable yet (not published, or no access)." }
+    }
+}
+Write-Host ''
+
+# --- 3. .env -----------------------------------------------------------------
+Write-Host '[3/5] Environment file (.env)'
+if (-not (Test-Path -LiteralPath $ExampleFile -PathType Leaf)) {
+    Fail "Missing $ExampleFile"
+} else {
+    if (-not (Test-Path -LiteralPath $EnvFile)) { [IO.File]::WriteAllText($EnvFile, '') }
+    $kept = 0; $entered = 0
+    foreach ($line in (Read-Lines $ExampleFile)) {
+        $line = $line.Trim()
+        if (-not $line -or $line.StartsWith('#') -or -not $line.Contains('=')) { continue }
+        $key = $line.Substring(0, $line.IndexOf('='))
+        if (Env-Get $key) { $kept++ } else { Prompt-Env $key; $entered++ }
+    }
+    Pass ".env is complete ($kept kept, $entered entered)."
+    if ((Read-Lines $EnvFile) | Where-Object { $_.StartsWith('SNOWFLAKE_PASSWORD=') }) {
+        Warn '.env still contains SNOWFLAKE_PASSWORD. It is no longer used; remove it.'
+    }
+}
+Write-Host ''
+
+# --- 4. Snowflake --------------------------------------------------------------
+Write-Host '[4/5] Snowflake (programmatic access token)'
+
+# Runs one statement through the SQL API. Returns @{ Status; Message; Row; Data; Host }. Status 0 = host unreachable.
+function Invoke-SnowflakeCheck([string]$Statement = 'SELECT CURRENT_USER(), CURRENT_ROLE(), CURRENT_WAREHOUSE()') {
+    $account   = Env-Get 'SNOWFLAKE_ACCOUNT'
+    $role      = Env-Get 'SNOWFLAKE_ROLE'
+    $warehouse = Env-Get 'SNOWFLAKE_WAREHOUSE'
+    # Account identifiers may use '_', which is not valid in hostnames.
+    $sfHost = $account.ToLower().Replace('_', '-') + '.snowflakecomputing.com'
+    $body = @{ statement = $Statement; timeout = 60 }
+    if ($role)      { $body.role = $role }
+    if ($warehouse) { $body.warehouse = $warehouse }
+    $headers = @{
+        'Authorization'                        = 'Bearer ' + ([IO.File]::ReadAllText($TokenFile)).Trim()
+        'X-Snowflake-Authorization-Token-Type' = 'PROGRAMMATIC_ACCESS_TOKEN'
+        'Accept'                               = 'application/json'
+    }
+    $result = @{ Status = 0; Message = ''; Row = ''; Data = @(); Host = $sfHost }
+    try {
+        $resp = Invoke-WebRequest -UseBasicParsing -Method Post -Uri "https://$sfHost/api/v2/statements" `
+            -Headers $headers -ContentType 'application/json' -UserAgent 'refuels-prerequisites/1.0' `
+            -Body ($body | ConvertTo-Json -Compress) -TimeoutSec 60 -ErrorAction Stop
+        $result.Status = [int]$resp.StatusCode
+        try { $result.Data = @(($resp.Content | ConvertFrom-Json).data); $result.Row = ($result.Data[0]) -join ', ' } catch { }
+    } catch [System.Net.WebException] {
+        $r = $_.Exception.Response
+        if (-not $r) { $result.Message = $_.Exception.Message; return $result }
+        $result.Status = [int]$r.StatusCode
+        # Windows PowerShell 5.1 has already read the error body into ErrorDetails.
+        try {
+            $raw = if ($_.ErrorDetails -and $_.ErrorDetails.Message) { $_.ErrorDetails.Message } else { (New-Object IO.StreamReader($r.GetResponseStream())).ReadToEnd() }
+            $result.Message = ($raw | ConvertFrom-Json).message
+        } catch { }
+    } catch {
+        $result.Message = $_.Exception.Message
+    }
+    return $result
+}
+
+if (-not (Env-Get 'SNOWFLAKE_ACCOUNT') -or -not (Env-Get 'SNOWFLAKE_USER')) {
+    Fail 'SNOWFLAKE_ACCOUNT and SNOWFLAKE_USER must be set in .env (step 3).'
+} else {
+    if (Test-Path -LiteralPath $TokenFile -PathType Container) {
+        # Docker creates a directory when the file is missing at mount time.
+        if (@(Get-ChildItem -LiteralPath $TokenFile -Force).Count -eq 0) {
+            Remove-Item -LiteralPath $TokenFile
+            Write-Host '  Removed an empty snowflake.token directory left by a Docker mount.'
+        } else {
+            Abort 'snowflake.token is a non-empty directory. Delete it and re-run.'
+        }
+    }
+    if (-not (Test-Path -LiteralPath $TokenFile -PathType Leaf) -or -not ([IO.File]::ReadAllText($TokenFile)).Trim()) {
+        Write-Host '  No token found in snowflake.token.'
+        Save-Token
+    }
+
+    $sfOk = $false
+    for ($i = 1; $i -le $MaxAttempts; $i++) {
+        $r = Invoke-SnowflakeCheck
+        $suffix = if ($r.Message) { ": $($r.Message)" } else { '' }
+        if ($r.Status -eq 200 -or $r.Status -eq 202) {
+            $detail = if ($r.Row) { " (user, role, warehouse: $($r.Row))" } else { '' }
+            Pass "Token authenticated against $($r.Host)$detail."
+            $sfOk = $true
+            break
+        } elseif ($r.Status -eq 401 -or $r.Status -eq 403) {
+            Write-Host "  Snowflake rejected the token (HTTP $($r.Status)$suffix)."
+            Write-Host '  It may be wrong or expired, or the user may need a network policy.'
+            if ($i -lt $MaxAttempts) { Save-Token }
+        } elseif ($r.Status -eq 422) {
+            Write-Host "  The token works, but the session settings were rejected (HTTP 422$suffix)."
+            if ($i -lt $MaxAttempts) { Prompt-Env 'SNOWFLAKE_ROLE'; Prompt-Env 'SNOWFLAKE_WAREHOUSE' }
+        } elseif ($r.Status -eq 0) {
+            Write-Host "  Could not reach $($r.Host)$suffix"
+            Write-Host '  Check the account identifier (orgname-accountname) and your network.'
+            if ($i -lt $MaxAttempts) { Prompt-Env 'SNOWFLAKE_ACCOUNT' }
+        } else {
+            Write-Host "  Unexpected response from Snowflake (HTTP $($r.Status)$suffix)."
+            break
+        }
+    }
+
+    if ($sfOk) {
+        # Drivers log in with the user's LOGIN_NAME, which can differ from its name (e.g. an
+        # email address). Keep SNOWFLAKE_USER in sync with the token owner's login name.
+        $actualUser = ''
+        try { $actualUser = [string]$r.Data[0][0] } catch { }
+        $configuredUser = Env-Get 'SNOWFLAKE_USER'
+        $loginName = ''
+        if ($actualUser -and -not $actualUser.Contains('"')) {
+            $d = Invoke-SnowflakeCheck ('DESCRIBE USER "' + $actualUser + '"')
+            if ($d.Status -eq 200) { foreach ($row in $d.Data) { if ($row[0] -eq 'LOGIN_NAME') { $loginName = [string]$row[1] } } }
+        }
+        if (-not $loginName) {
+            Warn "Could not read the token owner's login name; SNOWFLAKE_USER left unchanged. It must be the LOGIN_NAME."
+        } elseif ($loginName -ne $configuredUser) {   # -ne is case-insensitive
+            Env-Set 'SNOWFLAKE_USER' $loginName
+            Warn "SNOWFLAKE_USER did not match the token owner's login name. Updated .env."
+        } else {
+            Pass "SNOWFLAKE_USER matches the token owner's login name."
+        }
+    } else {
+        Fail 'Could not authenticate to Snowflake. Fix the issue above and re-run.'
+    }
+}
+Write-Host ''
+
+# --- 5. Host folders ---------------------------------------------------------
+Write-Host '[5/5] Host folders'
+foreach ($d in 'logs', 'reports') { [void](New-Item -ItemType Directory -Force -Path (Join-Path $Root $d)) }
+Pass 'logs\ and reports\ exist.'
+Write-Host ''
+
+# --- Summary -----------------------------------------------------------------
+Remove-Item -LiteralPath $TmpOut -ErrorAction SilentlyContinue
+if ($script:Failures -eq 0) {
+    Write-Host 'All prerequisites are in place.'
+    Write-Host "Next: run the pipeline (see README, 'Usage')."
+    exit 0
+}
+Write-Host "$($script:Failures) step(s) failed (see above). Fix them and re-run setup_scripts\prerequisites.bat."
+pause
+exit 1

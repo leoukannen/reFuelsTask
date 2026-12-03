@@ -1,0 +1,46 @@
+# Two services: PostgreSQL (official image) and the Python runtime.
+#   Full run:     docker compose run --rm app            (A -> C -> B)
+#   One script:   docker compose run --rm app intake     (or snowflake-setup / upload)
+#   Stop after:   docker compose down                    (data stays in the pgdata volume)
+# Values come from .env (see PREREQUISITES.md); the Snowflake token from ./snowflake.token.
+name: refuels
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB in .env}
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  app:
+    image: ghcr.io/leoukannen/refuelstask:latest
+    build: .
+    env_file: .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./logs:/app/logs
+      - ./reports:/app/reports
+    secrets:
+      - snowflake_token
+    command: ["all"]
+
+networks:
+  default:
+    name: refuels_net
+
+volumes:
+  pgdata: {}
+
+secrets:
+  snowflake_token:
+    file: ./snowflake.token

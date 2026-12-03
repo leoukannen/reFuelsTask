@@ -11,19 +11,34 @@ From the project root, run the script for your OS:
 | Windows (cmd or PowerShell) | `setup_scripts\prerequisites.bat` |
 | Linux / macOS | `./setup_scripts/prerequisites.sh` |
 
-Both scripts do the same five steps and ask you for input when they need it:
+The same script sets up **and** verifies. Every step first tries what is already available, and only asks you for input when something is missing or doesn't work. Once everything is in place, re-running it asks nothing and just confirms that everything still works. Run it again whenever something changes, for example after a token expires.
 
-1. **Check Docker.** They confirm Docker and Docker Compose v2 are installed and the Docker engine is running. If Docker is installed but not running, they ask you to start it and retry, up to 3 times.
-2. **Log in to GHCR (optional).** They ask whether to log in to `ghcr.io`. If you say yes, they ask for your GitHub username and a token with the `read:packages` scope. The token is typed hidden. You only need this once per machine.
-3. **Create or complete `.env`.** They go through every key in `.env.example`:
-   - Keys that already have a value in `.env` are kept.
-   - For any other key you're asked for a value. Press Enter to accept the default shown in `[brackets]`.
-   - Values for keys containing `PASSWORD`, `TOKEN` or `SECRET` are typed hidden.
-   - If `.env` already exists, you can choose to recreate it from scratch. The old file is backed up to `.env.bak`.
-4. **Store the Snowflake token.** They ask for your Snowflake [programmatic access token](#snowflake-programmatic-access-token) (typed hidden) and save it to `snowflake.token` in the project root. If the file already exists, they ask whether to replace it, for example when the token has expired.
-5. **Create host folders.** They create `logs/` and `reports/` in the project root.
+| Step | Uses what's already there | Asks you only when |
+|---|---|---|
+| 1. **Docker** | Checks the engine is running and Docker Compose v2 is available. | Docker isn't running. You start it and press Enter to retry. |
+| 2. **GHCR** | Re-validates the `ghcr.io` login stored by Docker. | There's no stored login or it no longer works. It asks for your GitHub username and a token with `read:packages` (typed hidden). |
+| 3. **`.env`** | Keeps every value already in `.env`. | A key from `.env.example` is missing or empty. Press Enter to accept the default in `[brackets]`. Keys containing `PASSWORD`, `TOKEN` or `SECRET` are typed hidden. |
+| 4. **Snowflake** | Authenticates with `snowflake.token` and the `.env` settings. | It depends on what fails (see the table below). |
+| 5. **Folders** | Creates `logs/` and `reports/` if they're missing. | Never. |
+
+Snowflake is checked by running `SELECT CURRENT_USER(), CURRENT_ROLE(), CURRENT_WAREHOUSE()` through the Snowflake SQL API. The token goes only in a request header and is never printed or passed on a command line. When something fails, the script asks only for what's needed to fix it, then tries again:
+
+| Result | Likely cause | The script asks for |
+|---|---|---|
+| No token file / empty token | First run | A token |
+| HTTP 401 / 403 | The token is wrong or expired, or the user needs a network policy | A new token |
+| HTTP 422 | `SNOWFLAKE_ROLE` or `SNOWFLAKE_WAREHOUSE` is wrong or not granted | Role and warehouse (Enter keeps the current value) |
+| Could not reach host | `SNOWFLAKE_ACCOUNT` is wrong (use `orgname-accountname`), or there's a network problem | The account identifier |
+
+If authentication succeeds, the script also reads the token owner's `LOGIN_NAME` and updates `SNOWFLAKE_USER` in `.env` if it differs. The pipeline's Snowflake driver logs in with that name, and rejects the token as "invalid" if the name is wrong.
+
+Each step prints `[PASS]`, `[WARN]` or `[FAIL]`. The exit code is `0` when nothing failed and `1` otherwise. A warning that the runtime image isn't reachable is expected until the first release tag is published.
 
 Every prompt allows at most 3 attempts. If the input ends (for example, the script runs with no terminal attached), the script stops with an error instead of waiting forever.
+
+To change a value that already works, edit `.env` or replace `snowflake.token` directly. To have the script ask again, delete the value from `.env` or delete the file, then re-run.
+
+The `.sh` needs `curl`. The `.bat` runs Windows PowerShell code embedded in the same file (PowerShell ships with Windows).
 
 ## Manual setup
 
@@ -37,6 +52,7 @@ If you'd rather not use the scripts:
 3. Copy `.env.example` to `.env` and fill in every value (see below).
 4. Save your Snowflake programmatic access token, with nothing else in the file, as `snowflake.token` in the project root.
 5. Create the `logs/` and `reports/` folders in the project root.
+6. Run the setup script anyway. With everything in place, it just verifies it all works.
 
 ## Environment variables (`.env`)
 
@@ -50,7 +66,7 @@ If you'd rather not use the scripts:
 | `POSTGRES_USER` | `refuels` | Database user. |
 | `POSTGRES_PASSWORD` | none | Database password. You choose it on the first run. |
 | `SNOWFLAKE_ACCOUNT` | none | Snowflake account identifier (for example `orgname-accountname`). |
-| `SNOWFLAKE_USER` | none | Snowflake user. |
+| `SNOWFLAKE_USER` | none | The user's Snowflake **login name** (`LOGIN_NAME`). This can be an email address and differ from the user name shown in Snowsight. The setup script corrects it automatically from the token. |
 | `SNOWFLAKE_ROLE` | `ACCOUNTADMIN` | Role used by scripts C and B. |
 | `SNOWFLAKE_WAREHOUSE` | `COMPUTE_WH` | Warehouse. `COMPUTE_WH` is the default on a trial account. |
 | `SNOWFLAKE_DATABASE` | `REFUELS` | Destination database. Script C creates it if it's missing. |
@@ -69,9 +85,9 @@ Scripts C and B authenticate to Snowflake with a programmatic access token (PAT)
 - **Create one** in Snowsight: your user profile > **Settings** > **Authentication** > **Programmatic access tokens** > **Generate new token**. Restrict it to the role in `SNOWFLAKE_ROLE`. Snowflake shows the token only once, so copy it straight away.
 - **Store it** by running the setup script, or by saving it as `snowflake.token` in the project root. `*.token` is gitignored. Never commit it, and never put it in `.env`.
 - **Use in the container:** the file is mounted read-only at `/run/secrets/snowflake_token`.
-- **When it expires** (PATs have an expiry date), generate a new one and re-run the setup script, answering **Y** to "Replace it?".
+- **When it expires** (PATs have an expiry date), re-run the setup script. Snowflake rejects the old token, so the script asks for a new one.
 - **Network policy:** depending on your account settings, Snowflake may require the user to be covered by a network policy before a PAT can be used. If authentication is rejected, check this first.
-- Create the file before the first `docker run`. If it's missing, Docker creates an empty *directory* named `snowflake.token` in its place. Delete that directory and run the setup script.
+- Create the file before the first `docker run`. If it's missing, Docker creates an empty *directory* named `snowflake.token` in its place. The setup script removes that empty directory automatically and asks for the token.
 
 ## Next step
 
