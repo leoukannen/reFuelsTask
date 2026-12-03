@@ -191,3 +191,15 @@ Answers longer than 400 characters keep only their last 400 characters.
 **Answer:**
 
 > Pushed d1da8f8. No-tag test: 0 workflow runs, no GHCR image. Tag v0.1: tests and a no-cache build passed, and v0.1 and latest were pushed (same digest). Pulling on this machine was denied: the stored GHCR login is a fine-grained token, which GHCR rejects. Prerequisites scripts now detect that and ask for a classic ghp_ token with read:packages. Retry needs that token.
+
+---
+
+## 14. 2026-12-03 15:15:43 +0100
+
+**Prompt:**
+
+> token is replaced
+
+**Answer:**
+
+> With the new classic token, the prerequisites check passes, including pulling the image. Pulled v0.1 and latest from GHCR: same digest, built by CI from d1da8f8 (labels version=v0.1). A full run with the pulled image: A skipped unchanged files, C found Snowflake ready, B had nothing to send. Exit code 0; errors.log is empty.
