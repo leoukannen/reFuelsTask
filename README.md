@@ -69,6 +69,14 @@ PostgreSQL tables (schema `refuels`, defined in `src/refuels/db/models.py`, migr
 | `quarantine` | Rows that failed validation: the raw row (JSON), the reasons, file, line and load. |
 | `snowflake_upload` | Per-row upload tracking owned by script B: what was sent (a fingerprint of the row's state) and when. |
 
+Reporting view (defined once in `src/refuels/db/views.py`, in SQL that runs unchanged on both databases):
+
+| View | Rows (`metric`, `total`) |
+|---|---|
+| `licence_summary` | `total_rows`: every row in `licence_record` (all versions, current and closed). `active_hgv_vehicles`: heavy goods vehicles on currently valid licences (`is_current` and `LicenceStatus = lsts_valid`). Counted from `VehiclesSpecified` (the vehicles actually on the licence, not the authorised maximum), once per licence, because every manager/director row of a licence repeats the same count. |
+
+PostgreSQL gets it from migration `0002`. In Snowflake, script C creates it as `LICENCE_SUMMARY` over `LICENCE_RECORD`, so its numbers match PostgreSQL once B has sent the rows. A view holds no rows of its own, so it needs no upload tracking.
+
 Validation rules, applied per row:
 - Required columns: non-empty.
 - Integer columns: whole numbers ≥ 0.
@@ -81,7 +89,7 @@ Within a file, identical rows for the same record key are de-duplicated, with a 
 
 #### How the scripts work
 - **A (intake):** for each changed file, a [dlt](https://dlthub.com/) pipeline loads the validated snapshot into the staging table `refuels_staging.licence_snapshot` (dlt-managed, replaced on each load). One PostgreSQL transaction then merges it into `licence_record` (close changed or removed versions, insert new ones), stores quarantined rows and updates `source_file`. Files are processed independently: one failing file doesn't block the others.
-- **C (snowflake-setup):** inspects Snowflake with `SHOW` commands (warehouse, database, schema, columns). If everything exists it stops there. Otherwise it creates only what's missing: tables from the SQLAlchemy models marked `info={"snowflake": True}`, with types mapped from the models, and missing columns are added.
+- **C (snowflake-setup):** inspects Snowflake with `SHOW` commands (warehouse, database, schema, columns). If everything exists it stops there. Otherwise it creates only what's missing: tables from the SQLAlchemy models marked `info={"snowflake": True}`, with types mapped from the models, and missing columns are added. It then creates the reporting views, or replaces any view whose definition has changed (checked with `SHOW VIEWS`). B needs only the tables, so a missing view never blocks an upload.
 - **B (upload):** selects rows that are unsent or changed since sending, in batches of 50,000. Each batch goes to a CSV, then a `PUT` to a session-scoped temporary table, then `COPY`, then a `MERGE` on `ID` into the target table. Only then are the rows marked as sent in PostgreSQL. If a run is interrupted, the unmarked rows are re-sent next time, and the `MERGE` makes that safe.
 
 ### 3. CI/CD
@@ -203,9 +211,10 @@ src/refuels/
   __main__.py                       CLI: all | intake | snowflake-setup | upload
   config.py, logging_setup.py       environment configuration, log files
   db/models.py, db/engine.py        SQLAlchemy models, engine, migrations at startup
+  db/views.py                       reporting views (PostgreSQL and Snowflake)
   intake/                           script A: ckan.py, validate.py, pipeline.py (dlt + merge)
   snowflake/                        scripts C and B: destination.py, setup.py, upload.py
-tests/                              unit tests (validation, Snowflake DDL/CSV)
+tests/                              unit tests (validation, Snowflake DDL/CSV, views)
 setup_scripts/                      prerequisites.bat / prerequisites.sh
 ```
 

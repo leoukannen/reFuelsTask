@@ -1,7 +1,7 @@
 """Script C (snowflake-setup): make sure Snowflake can receive the data.
 
 Inspects the warehouse, database, schema and the tables generated from the SQLAlchemy models
-(tables marked {"snowflake": True}). If everything exists it exits early without changing
+(tables marked {"snowflake": True}) and the reporting views (refuels.db.views). If everything exists it exits early without changing
 anything; otherwise it creates only what is missing (idempotent).
 """
 
@@ -11,7 +11,10 @@ import logging
 
 from refuels.config import SnowflakeSettings
 from refuels.db.models import snowflake_tables
-from refuels.snowflake.destination import add_column_sql, connect, create_table_sql, inspect
+from refuels.db.views import VIEWS
+from refuels.snowflake.destination import (
+    add_column_sql, connect, create_table_sql, create_view_sql, inspect, view_name,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +41,9 @@ def run_snowflake_setup(sf: SnowflakeSettings) -> bool:
                 statements.append(create_table_sql(sf, table))
             for column in state.missing_columns.get(table.name.upper(), []):
                 statements.append(add_column_sql(sf, table, column))
+        for view in VIEWS:  # after the tables they read from
+            if view_name(view) in state.missing_views:
+                statements.append(create_view_sql(sf, view))
 
         for sql in statements:
             logger.info("Snowflake: %s", sql.splitlines()[0])

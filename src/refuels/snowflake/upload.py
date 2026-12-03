@@ -120,7 +120,7 @@ def run_upload(engine: Engine, sf: SnowflakeSettings) -> UploadResult:
 
     with connect(sf) as conn, conn.cursor() as cur, tempfile.TemporaryDirectory(prefix="refuels_upload_") as tmp:
         state = inspect(cur, sf)
-        if not state.ready:
+        if not state.tables_ready:
             logger.error("Snowflake destination is not ready (%s); nothing was sent. "
                          "Run snowflake-setup (script C) first.", state.describe(sf))
             result.ok = False

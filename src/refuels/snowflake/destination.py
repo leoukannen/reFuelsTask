@@ -10,7 +10,8 @@ from dataclasses import dataclass, field
 from sqlalchemy import BigInteger, Boolean, Date, DateTime, Integer, String, Table
 
 from refuels.config import SnowflakeSettings
-from refuels.db.models import snowflake_tables
+from refuels.db.models import LicenceRecord, snowflake_tables
+from refuels.db.views import VIEWS, View
 
 
 def connect(sf: SnowflakeSettings):
@@ -79,6 +80,24 @@ def add_column_sql(sf: SnowflakeSettings, table: Table, column_name: str) -> str
     return f"ALTER TABLE {fq_name(sf, table)} ADD COLUMN {column.name.upper()} {snowflake_type(column)}"
 
 
+def view_name(view: View) -> str:
+    return view.name.upper()
+
+
+def view_select_sql(sf: SnowflakeSettings, view: View) -> str:
+    return view.select_sql(fq_name(sf, LicenceRecord.__table__))
+
+
+def create_view_sql(sf: SnowflakeSettings, view: View) -> str:
+    comment = view.comment.replace("'", "''")
+    return (f"CREATE OR REPLACE VIEW {sf.database}.{sf.schema}.{view_name(view)}\n"
+            f"COMMENT = '{comment}'\nAS\n{view_select_sql(sf, view)}")
+
+
+def _squash(sql: str) -> str:
+    return " ".join(sql.split()).upper()
+
+
 # --- Inspection -------------------------------------------------------------------
 
 @dataclass
@@ -88,11 +107,18 @@ class DestinationState:
     schema_exists: bool = False
     missing_tables: list[str] = field(default_factory=list)
     missing_columns: dict[str, list[str]] = field(default_factory=dict)
+    missing_views: list[str] = field(default_factory=list)  # absent or with an outdated definition
+
+    @property
+    def tables_ready(self) -> bool:
+        """What script B needs to send rows."""
+        return (self.warehouse_exists and self.database_exists and self.schema_exists
+                and not self.missing_tables and not self.missing_columns)
 
     @property
     def ready(self) -> bool:
-        return (self.warehouse_exists and self.database_exists and self.schema_exists
-                and not self.missing_tables and not self.missing_columns)
+        """Everything script C manages, views included."""
+        return self.tables_ready and not self.missing_views
 
     def describe(self, sf: SnowflakeSettings) -> str:
         if self.ready:
@@ -106,6 +132,7 @@ class DestinationState:
             missing.append(f"schema {sf.database}.{sf.schema}")
         missing += [f"table {t}" for t in self.missing_tables]
         missing += [f"columns {t}({', '.join(cols)})" for t, cols in self.missing_columns.items()]
+        missing += [f"view {v} (absent or outdated)" for v in self.missing_views]
         return "missing " + "; ".join(missing)
 
 
@@ -141,4 +168,15 @@ def inspect(cur, sf: SnowflakeSettings) -> DestinationState:
         missing = [c for c in expected_columns(table) if c not in existing[name]]
         if missing:
             state.missing_columns[name] = missing
+
+    view_text: dict[str, str] = {}
+    if state.schema_exists:
+        cur.execute(f"SHOW VIEWS IN SCHEMA {sf.database}.{sf.schema}")
+        names = [d[0].lower() for d in cur.description]
+        n_idx, t_idx = names.index("name"), names.index("text")
+        view_text = {row[n_idx].upper(): row[t_idx] or "" for row in cur.fetchall()}
+    for view in VIEWS:
+        # SHOW VIEWS returns the CREATE statement as submitted: compare its query part.
+        if _squash(view_select_sql(sf, view)) not in _squash(view_text.get(view_name(view), "")):
+            state.missing_views.append(view_name(view))
     return state

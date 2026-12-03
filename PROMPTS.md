@@ -215,3 +215,27 @@ Answers longer than 400 characters keep only their last 400 characters.
 **Answer:**
 
 > Both prerequisites scripts now use ./ghcr.token (gitignored). If the file is missing, they save Docker's stored login when it works. Otherwise they prompt. The GitHub user is looked up from the token. Fixed a Windows bug: PowerShell prepended a BOM to the token piped to docker login. Tested the file, the migration and bad tokens on .sh and .bat. Docs updated. Not committed.
+
+---
+
+## 16. 2026-12-03 16:08:10 +0100
+
+**Prompt:**
+
+> add a view to postgresql which shows total rows on LICENSES, and another row with the total number of valid/active heavy goods vehicles. this should also be sent to snowflake.
+
+**Answer:**
+
+> Both views return total_rows 179,314 and active_hgv_vehicles 446,547. A C re-run finds the view and changes nothing. Note: .env says POSTGRES_USER=refuels, but the pgdata volume was created with refuels1; I ran with a one-off override and changed neither. 21 tests pass. Not committed.
+
+---
+
+## 17. 2026-12-03 16:09:04 +0100
+
+**Prompt:**
+
+> commit and push the changes -- don't mind the mismatched .env values
+
+**Answer:**
+
+> Committed the licence_summary view (migration 0002, Snowflake view created by script C, tests, README, PROMPTS.md) to main and pushed it to origin. No tag was pushed, so CI does not build an image. .env and the token files stay untracked.
